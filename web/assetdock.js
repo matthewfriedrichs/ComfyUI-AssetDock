@@ -9,7 +9,8 @@ import { api } from "../../scripts/api.js";
 // Layout: a wrapping grid — the user picks how many cards fit per row and the
 // grid scrolls vertically, paging in more assets with the API's keyset cursor
 // (infinite scroll). New generations are prepended on queue drain without
-// disturbing the scroll position.
+// disturbing the scroll position. The header's Fit toggle letterboxes frames
+// into the cell (contain) instead of cropping them (cover).
 //
 // Keyboard (dock open, lightbox closed): left/right move one card, up/down one
 // row, PageUp/PageDown jump a viewport page, Home/End jump to the ends, Enter
@@ -36,6 +37,7 @@ const state = {
   open: localStorage.getItem("assetdock.open") === "1",
   filter: localStorage.getItem("assetdock.filter") || "all", // all | image | video
   cols: clampCols(parseInt(localStorage.getItem("assetdock.cols") || "8", 10)),
+  fit: localStorage.getItem("assetdock.fit") === "1", // fit frames to cell (no crop)
   assets: [],
   seenIds: new Set(),
   selectedId: null,
@@ -61,6 +63,7 @@ let cardsEl = null;
 let headerEl = null;
 let countEl = null;
 let colsEl = null;
+let fitEl = null;
 let cardsById = {};
 let sentinelEl = null;
 
@@ -297,7 +300,8 @@ function buildCard(asset) {
     media.loading = "lazy";
     thumb.appendChild(media);
   }
-  media.style.cssText = "width:100%;height:100%;object-fit:cover;display:block;";
+  media.className = "assetdock-media";
+  media.style.cssText = "width:100%;height:100%;display:block;";
   media.onerror = () => {
     media.remove();
     const ph = document.createElement("div");
@@ -394,6 +398,16 @@ function setCols(n) {
   if (colsEl) colsEl.textContent = String(state.cols);
 }
 
+function setFit(on) {
+  state.fit = !!on;
+  localStorage.setItem("assetdock.fit", state.fit ? "1" : "0");
+  if (cardsEl) cardsEl.classList.toggle("assetdock-fit", state.fit);
+  if (fitEl) {
+    fitEl.style.background = state.fit ? "#312e81" : "transparent";
+    fitEl.style.color = state.fit ? "#f4f4f5" : "#a1a1aa";
+  }
+}
+
 function setFilter(next) {
   state.filter = next;
   localStorage.setItem("assetdock.filter", next);
@@ -460,6 +474,15 @@ function buildHeader() {
     stepBtn("+", "More columns", () => setCols(state.cols + 1))
   );
 
+  // Fit toggle: letterbox frames into the available space instead of cropping.
+  fitEl = document.createElement("button");
+  fitEl.textContent = "Fit";
+  fitEl.title = "Fit image/video frames to the available space (no cropping)";
+  fitEl.style.cssText =
+    "border:1px solid #3f3f46;border-radius:4px;background:transparent;color:#a1a1aa;" +
+    "font-size:11px;padding:2px 8px;cursor:pointer;margin-left:4px;";
+  fitEl.onclick = () => setFit(!state.fit);
+
   const spacer = document.createElement("div");
   spacer.style.flex = "1";
 
@@ -479,7 +502,7 @@ function buildHeader() {
     "font-size:12px;padding:2px 10px;cursor:pointer;";
   close.onclick = () => setOpen(false);
 
-  head.append(title, countEl, chips, colsWrap, spacer, refresh, close);
+  head.append(title, countEl, chips, colsWrap, fitEl, spacer, refresh, close);
   return head;
 }
 
@@ -511,7 +534,16 @@ function buildUI() {
   panelEl.append(headerEl, cardsEl);
   document.body.appendChild(panelEl);
 
+  // Thumbnail fit mode is a class on the grid: cover (crop to fill, default)
+  // or contain (letterbox the whole frame). One stylesheet, zero rebuilds.
+  const style = document.createElement("style");
+  style.textContent =
+    ".assetdock-media{object-fit:cover}" +
+    ".assetdock-fit .assetdock-media{object-fit:contain}";
+  document.head.appendChild(style);
+
   setFilter(state.filter); // sync chip styling without clobbering state
+  setFit(state.fit);
   applyOpen();
 }
 

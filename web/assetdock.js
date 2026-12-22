@@ -60,6 +60,7 @@ const LIB_TYPES = {
   all: { tag: "models", label: "All models" },
   loras: { tag: "model_type:loras", label: "LoRAs" },
   checkpoints: { tag: "model_type:checkpoints", label: "Checkpoints" },
+  diffusion: { tag: "model_type:diffusion_models", label: "Diffusion" },
   vae: { tag: "model_type:vae", label: "VAE" },
   controlnet: { tag: "model_type:controlnet", label: "ControlNet" },
 };

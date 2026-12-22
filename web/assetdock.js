@@ -23,6 +23,13 @@ import { api } from "../../scripts/api.js";
 // the dock parses the embedded PNG tEXt chunks client-side (newest images
 // first, capped, cached in memory). No server or custom-node changes needed.
 //
+// Drag-out: model cards are draggable. Dropping one on the canvas creates the
+// matching loader node (LoraLoader/VAELoader/…) with the file pre-selected;
+// dropping a LoRA on a BetterTextBox textarea inserts its @lora(...) directive
+// (native HTML5 text drop). Fresh outputs: the assets DB indexes files
+// asynchronously, so after the queue drains the dock retries its refresh until
+// the asset total grows.
+//
 // Keyboard (dock open, lightbox closed): left/right move one card, up/down one
 // row, PageUp/PageDown jump a viewport page, Home/End jump to the ends, Enter
 // opens the lightbox. In the lightbox, left/right step through the list.
@@ -53,6 +60,15 @@ const LIB_TYPES = {
   checkpoints: { tag: "model_type:checkpoints", label: "Checkpoints" },
   vae: { tag: "model_type:vae", label: "VAE" },
   controlnet: { tag: "model_type:controlnet", label: "ControlNet" },
+};
+
+// Dragging a model card onto the canvas creates the matching loader node.
+const LOADER_NODES = {
+  "model_type:loras": { type: "LoraLoader", widget: "lora_name" },
+  "model_type:checkpoints": { type: "CheckpointLoaderSimple", widget: "ckpt_name" },
+  "model_type:vae": { type: "VAELoader", widget: "vae_name" },
+  "model_type:controlnet": { type: "ControlNetLoader", widget: "control_net_name" },
+  "model_type:diffusion_models": { type: "UNETLoader", widget: "unet_name" },
 };
 
 const state = {
@@ -374,6 +390,21 @@ function buildCard(asset) {
     toggleFavorite(asset);
   };
 
+  if (loaderMappingFor(asset)) {
+    card.draggable = true;
+    card.addEventListener("dragstart", (e) => {
+      dockDragAsset = asset;
+      e.dataTransfer.effectAllowed = "copy";
+      // LoRAs carry an @lora directive as text so dropping on a BetterTextBox
+      // textarea inserts it natively at the caret.
+      const isLora = (asset.tags || []).includes("model_type:loras");
+      e.dataTransfer.setData(
+        "text/plain",
+        isLora ? loraDirectiveText(asset) : asset.name
+      );
+    });
+  }
+
   const thumb = document.createElement("div");
   thumb.style.cssText = `flex:0 0 ${CARD_H}px;position:relative;background:#000;overflow:hidden;`;
 
@@ -669,6 +700,129 @@ function updateSearchPlaceholder() {
     state.mode === "library"
       ? "Search LoRA / model names…"
       : "Search prompts in images…";
+}
+
+// --- drag out to canvas ------------------------------------------------------
+
+// Model cards are draggable. Dropping one on the graph canvas creates the
+// matching loader node with the file pre-selected — mirroring the frontend's
+// own addNodeAt (addNodeMenu.ts): LiteGraph.createNode with targetGraph,
+// position, attach, change-tracked. Dropping a LoRA on a BetterTextBox
+// textarea inserts its @lora(...) directive instead (native HTML5 text drop;
+// the textarea keeps default behavior because we only intercept canvas drops).
+
+let dockDragAsset = null;
+
+function loaderMappingFor(asset) {
+  for (const t of asset.tags || []) {
+    if (LOADER_NODES[t]) return LOADER_NODES[t];
+  }
+  return null;
+}
+
+// Prefer a value that exists in the widget's own option list — separators and
+// folder prefixes can differ between the asset record and the server list.
+function pickLoaderValue(widget, asset) {
+  const candidates = [asset.loader_path, asset.name, asset.display_name].filter(Boolean);
+  const values = (widget && widget.options && widget.options.values) || [];
+  for (const c of candidates) {
+    if (values.includes(c)) return c;
+  }
+  const base = String(asset.name || "").toLowerCase();
+  if (base) {
+    for (const v of values) {
+      const lv = String(v).toLowerCase();
+      if (lv.endsWith(base)) return v;
+    }
+  }
+  return candidates[0] || "";
+}
+
+function loraDirectiveText(asset) {
+  const base = String(asset.loader_path || asset.name || "").replace(
+    /\.safetensors$/i,
+    ""
+  );
+  return `@lora(${base}, 1.0)`;
+}
+
+function onDockDragEnd() {
+  dockDragAsset = null;
+}
+
+// Only the graph canvas needs preventDefault on dragover (so the drop fires);
+// textareas keep the browser's native text-insert behavior untouched.
+function onDockDragOver(e) {
+  if (!dockDragAsset) return;
+  if (e.target && e.target.id === "graph-canvas") {
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+  }
+}
+
+function onDockDrop(e) {
+  if (!dockDragAsset) return;
+  const asset = dockDragAsset;
+  dockDragAsset = null;
+  if (!e.target || e.target.id !== "graph-canvas") return; // native text drop
+  e.preventDefault();
+  e.stopPropagation();
+  createLoaderNodeFor(asset, e.clientX, e.clientY);
+}
+
+function createLoaderNodeFor(asset, clientX, clientY) {
+  const mapping = loaderMappingFor(asset);
+  if (!mapping || !app.graph || !app.canvas || !window.LiteGraph) return;
+  const graph = app.graph;
+  const canvas = app.canvas;
+
+  let pos = null;
+  if (typeof canvas.convertEventToCanvasOffset === "function") {
+    try {
+      pos = canvas.convertEventToCanvasOffset({ clientX, clientY });
+    } catch {
+      pos = null;
+    }
+  }
+  if (!pos || pos.length < 2) pos = viewportCenterPos();
+
+  graph.beforeChange?.();
+  let node = null;
+  try {
+    node = window.LiteGraph.createNode(mapping.type, undefined, {
+      targetGraph: graph,
+    });
+    if (node) {
+      node.pos = pos;
+      graph.add(node);
+      const w = (node.widgets || []).find((x) => x.name === mapping.widget);
+      if (w) {
+        const value = pickLoaderValue(w, asset);
+        w.value = value;
+        w.callback?.(value);
+      }
+    }
+  } finally {
+    graph.afterChange?.();
+  }
+
+  if (node) {
+    try {
+      canvas.selectItems?.([node]);
+    } catch {
+      /* selection is best-effort */
+    }
+  }
+}
+
+function viewportCenterPos() {
+  const ds = app.canvas.ds;
+  const el = app.canvas.canvas;
+  if (!ds || !el) return [0, 0];
+  return [
+    (-ds.offset[0] + el.width / 2) / ds.scale,
+    (-ds.offset[1] + el.height / 2) / ds.scale,
+  ];
 }
 
 // --- selection & keyboard ----------------------------------------------------
@@ -1159,7 +1313,23 @@ function onStatus(evt) {
     (status.queue_pending && status.queue_pending.length) > 0;
   const drained = state.lastBusy && !busy;
   state.lastBusy = busy;
-  if (drained && state.open) refreshTop();
+  if (drained && state.open) schedulePostDrainRefresh();
+}
+
+// The assets DB indexes new files asynchronously — the seeder queues an output
+// scan after execution, so a single refresh at queue-drain can run before the
+// new file is indexed and miss it. Retry until the total grows (or give up).
+function schedulePostDrainRefresh() {
+  const startTotal = state.total;
+  refreshTop(true);
+  let attempt = 0;
+  const retry = () => {
+    if (!state.open || attempt >= 4) return;
+    if (state.total > startTotal) return; // indexed and picked up
+    attempt++;
+    refreshTop(true).then(() => setTimeout(retry, 2500));
+  };
+  setTimeout(retry, 2000);
 }
 
 app.registerExtension({
@@ -1168,6 +1338,9 @@ app.registerExtension({
     buildUI();
     loadMore();
     document.addEventListener("keydown", onKeyDown);
+    document.addEventListener("dragover", onDockDragOver, true);
+    document.addEventListener("drop", onDockDrop, true);
+    document.addEventListener("dragend", onDockDragEnd, true);
     api.addEventListener("status", onStatus);
   },
 });

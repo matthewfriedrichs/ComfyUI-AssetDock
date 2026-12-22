@@ -12,6 +12,12 @@ import { api } from "../../scripts/api.js";
 // disturbing the scroll position. The header's Fit toggle letterboxes frames
 // into the cell (contain) instead of cropping them (cover).
 //
+// Two modes: Media (generated images/videos) and Library (model files —
+// LoRAs, checkpoints, VAEs, ControlNets — already indexed in the assets DB).
+// Any asset can be starred; favorites are stored server-side as the "favorite"
+// tag via POST/DELETE /api/assets/{id}/tags, so they also show in the
+// official Assets panel.
+//
 // Keyboard (dock open, lightbox closed): left/right move one card, up/down one
 // row, PageUp/PageDown jump a viewport page, Home/End jump to the ends, Enter
 // opens the lightbox. In the lightbox, left/right step through the list.
@@ -33,17 +39,31 @@ const COLS_MIN = 2;
 const COLS_MAX = 24;
 const SEL_OUTLINE = "2px solid #818cf8";
 
+const LIB_TYPES = {
+  all: { tag: "models", label: "All models" },
+  loras: { tag: "model_type:loras", label: "LoRAs" },
+  checkpoints: { tag: "model_type:checkpoints", label: "Checkpoints" },
+  vae: { tag: "model_type:vae", label: "VAE" },
+  controlnet: { tag: "model_type:controlnet", label: "ControlNet" },
+};
+
 const state = {
   open: localStorage.getItem("assetdock.open") === "1",
   filter: localStorage.getItem("assetdock.filter") || "all", // all | image | video
   cols: clampCols(parseInt(localStorage.getItem("assetdock.cols") || "8", 10)),
   fit: localStorage.getItem("assetdock.fit") === "1", // fit frames to cell (no crop)
+  mode: localStorage.getItem("assetdock.mode") === "library" ? "library" : "media",
+  libType: Object.hasOwn(LIB_TYPES, localStorage.getItem("assetdock.libType"))
+    ? localStorage.getItem("assetdock.libType")
+    : "loras",
+  favOnly: localStorage.getItem("assetdock.fav") === "1",
   assets: [],
   seenIds: new Set(),
   selectedId: null,
   afterCursor: null,
   hasMore: true,
   total: 0,
+  queryGen: 0, // bumped on mode/filter change to discard in-flight responses
   loadedOnce: false,
   inflight: false,
   lastFetch: 0,
@@ -64,6 +84,8 @@ let headerEl = null;
 let countEl = null;
 let colsEl = null;
 let fitEl = null;
+let chipsEl = null;
+let tabsEl = null;
 let cardsById = {};
 let sentinelEl = null;
 
@@ -90,10 +112,23 @@ function fmtTime(iso) {
 
 // --- data -------------------------------------------------------------------
 
-// Server-side excludes in-flight PreviewImage dumps ("temp" tag); the client
-// filter below is a cheap safety net.
-const API_BASE =
-  "/api/assets?limit=" + PAGE_SIZE + "&sort=created_at&order=desc&tags_none=temp";
+// Query builder for the current mode: media = newest-first with temp previews
+// excluded; library = name-sorted model files filtered by type tag. The
+// "favorite" tag (when ★ is on) is applied server-side in both modes.
+function buildListUrl(afterCursor) {
+  const isLib = state.mode === "library";
+  let url =
+    "/api/assets?limit=" + PAGE_SIZE +
+    "&sort=" + (isLib ? "name" : "created_at") +
+    "&order=" + (isLib ? "asc" : "desc");
+  if (!isLib) url += "&tags_none=temp";
+  const tags = [];
+  if (isLib) tags.push(LIB_TYPES[state.libType].tag);
+  if (state.favOnly) tags.push("favorite");
+  if (tags.length) url += "&tags_all=" + encodeURIComponent(tags.join(","));
+  if (afterCursor) url += "&after=" + encodeURIComponent(afterCursor);
+  return url;
+}
 
 function isResult(a) {
   return !(a.tags || []).includes("temp");
@@ -112,12 +147,11 @@ async function fetchJson(url) {
 async function loadMore() {
   if (state.inflight || !state.hasMore) return;
   state.inflight = true;
+  const gen = state.queryGen;
   showSentinel();
   try {
-    let url = API_BASE;
-    if (state.afterCursor) url += "&after=" + encodeURIComponent(state.afterCursor);
-    const data = await fetchJson(url);
-    if (!data) return;
+    const data = await fetchJson(buildListUrl(state.afterCursor));
+    if (!data || gen !== state.queryGen) return; // mode/filter changed mid-flight
     state.total = typeof data.total === "number" ? data.total : state.total;
     state.hasMore = !!data.has_more;
     state.afterCursor = data.next_cursor || null;
@@ -147,9 +181,10 @@ async function refreshTop(force = false) {
   if (state.inflight) return;
   if (!state.loadedOnce) return loadMore();
   state.inflight = true;
+  const gen = state.queryGen;
   try {
-    const data = await fetchJson(API_BASE);
-    if (!data) return;
+    const data = await fetchJson(buildListUrl(null));
+    if (!data || gen !== state.queryGen) return;
     state.total = typeof data.total === "number" ? data.total : state.total;
     const prevTop = cardsEl ? cardsEl.scrollTop : 0;
     const added = addAssets((data.assets || []).filter(isResult), { prepend: true });
@@ -162,6 +197,20 @@ async function refreshTop(force = false) {
   } finally {
     state.inflight = false;
   }
+}
+
+// Wipe the loaded window and refetch from page 1 (mode/type/favorite changes).
+// Bumping queryGen makes any in-flight response for the old query harmless.
+function resetAndLoad() {
+  state.queryGen++;
+  state.assets = [];
+  state.seenIds = new Set();
+  state.selectedId = null;
+  state.afterCursor = null;
+  state.hasMore = true;
+  state.total = 0;
+  renderCards();
+  loadMore();
 }
 
 function addAssets(items, { prepend }) {
@@ -218,6 +267,7 @@ function hideSentinel() {
 // --- cards ------------------------------------------------------------------
 
 function visibleAssets() {
+  if (state.mode !== "media") return state.assets; // already server-filtered
   if (state.filter === "all") return state.assets;
   return state.assets.filter((a) => mediaKind(a) === state.filter);
 }
@@ -236,9 +286,15 @@ function showEmpty() {
   const empty = document.createElement("div");
   empty.dataset.emptyMsg = "1";
   empty.style.cssText = "padding:24px;color:#71717a;font-size:13px;grid-column:1/-1;";
-  empty.textContent = state.assets.length
-    ? "No assets match this filter yet."
-    : "No assets yet — run a workflow, or start ComfyUI with --enable-assets.";
+  if (state.favOnly && !state.assets.length) {
+    empty.textContent = "No favorites yet — star something with ☆ (or press f).";
+  } else if (state.mode === "library") {
+    empty.textContent = `No ${LIB_TYPES[state.libType].label.toLowerCase()} found.`;
+  } else {
+    empty.textContent = state.assets.length
+      ? "No assets match this filter yet."
+      : "No assets yet — run a workflow, or start ComfyUI with --enable-assets.";
+  }
   cardsEl.appendChild(empty);
 }
 
@@ -266,6 +322,7 @@ function appendCard(asset) {
 
 function buildCard(asset) {
   const kind = mediaKind(asset);
+  const model = isModelAsset(asset);
   const card = document.createElement("div");
   card.style.cssText =
     `height:${CARD_H_TOTAL}px;box-sizing:border-box;cursor:pointer;` +
@@ -275,42 +332,71 @@ function buildCard(asset) {
     `${asset.display_name || asset.name}\n${fmtTime(asset.created_at)}\n${fmtSize(asset.size)}`;
   card.onclick = () => {
     selectAsset(asset.id, false);
-    openLightbox(asset);
+    if (!model) openLightbox(asset);
+  };
+
+  const star = document.createElement("button");
+  star.dataset.star = "1";
+  const favNow = (asset.tags || []).includes("favorite");
+  star.textContent = favNow ? "★" : "☆";
+  star.title = favNow ? "Remove from favorites (f)" : "Add to favorites (f)";
+  star.style.cssText =
+    "position:absolute;top:4px;left:4px;z-index:2;border:none;background:rgba(0,0,0,.55);" +
+    "color:" + (favNow ? "#fbbf24" : "#a1a1aa") + ";border-radius:4px;padding:1px 6px;" +
+    "font-size:13px;line-height:1.4;cursor:pointer;";
+  star.onclick = (e) => {
+    e.stopPropagation();
+    toggleFavorite(asset);
   };
 
   const thumb = document.createElement("div");
   thumb.style.cssText = `flex:0 0 ${CARD_H}px;position:relative;background:#000;overflow:hidden;`;
 
-  let media;
-  if (kind === "video") {
-    media = document.createElement("video");
-    media.src = asset.preview_url;
-    media.muted = true;
-    media.preload = "metadata";
-    thumb.appendChild(media);
+  if (model) {
+    // Model files have no thumbnail: glyph + type badge instead.
+    const glyph = document.createElement("div");
+    glyph.textContent = "◈";
+    glyph.style.cssText =
+      "position:absolute;inset:0;display:flex;align-items:center;justify-content:center;" +
+      "font-size:40px;color:#3f3f46;";
     const badge = document.createElement("div");
-    badge.textContent = "▶";
+    badge.textContent = modelBadge(asset);
     badge.style.cssText =
-      "position:absolute;top:6px;right:6px;background:rgba(0,0,0,.65);color:#fff;" +
-      "border-radius:4px;padding:1px 6px;font-size:11px;pointer-events:none;";
-    thumb.appendChild(badge);
+      "position:absolute;top:6px;right:6px;background:rgba(0,0,0,.65);color:#a1a1aa;" +
+      "border-radius:4px;padding:1px 6px;font-size:10px;pointer-events:none;";
+    thumb.append(glyph, badge);
   } else {
-    media = document.createElement("img");
-    media.src = asset.preview_url;
-    media.loading = "lazy";
-    thumb.appendChild(media);
+    let media;
+    if (kind === "video") {
+      media = document.createElement("video");
+      media.src = asset.preview_url;
+      media.muted = true;
+      media.preload = "metadata";
+      thumb.appendChild(media);
+      const badge = document.createElement("div");
+      badge.textContent = "▶";
+      badge.style.cssText =
+        "position:absolute;top:6px;right:6px;background:rgba(0,0,0,.65);color:#fff;" +
+        "border-radius:4px;padding:1px 6px;font-size:11px;pointer-events:none;";
+      thumb.appendChild(badge);
+    } else {
+      media = document.createElement("img");
+      media.src = asset.preview_url;
+      media.loading = "lazy";
+      thumb.appendChild(media);
+    }
+    media.className = "assetdock-media";
+    media.style.cssText = "width:100%;height:100%;display:block;";
+    media.onerror = () => {
+      media.remove();
+      const ph = document.createElement("div");
+      ph.style.cssText =
+        "width:100%;height:100%;display:flex;align-items:center;justify-content:center;" +
+        "color:#71717a;font-size:11px;padding:4px;text-align:center;overflow:hidden;";
+      ph.textContent = asset.name || "?";
+      thumb.appendChild(ph);
+    };
   }
-  media.className = "assetdock-media";
-  media.style.cssText = "width:100%;height:100%;display:block;";
-  media.onerror = () => {
-    media.remove();
-    const ph = document.createElement("div");
-    ph.style.cssText =
-      "width:100%;height:100%;display:flex;align-items:center;justify-content:center;" +
-      "color:#71717a;font-size:11px;padding:4px;text-align:center;overflow:hidden;";
-    ph.textContent = asset.name || "?";
-    thumb.appendChild(ph);
-  };
 
   const cap = document.createElement("div");
   cap.style.cssText =
@@ -319,8 +405,71 @@ function buildCard(asset) {
     "white-space:nowrap;overflow:hidden;text-overflow:ellipsis;";
   cap.textContent = asset.display_name || asset.name;
 
-  card.append(thumb, cap);
+  card.append(star, thumb, cap);
   return card;
+}
+
+function isModelAsset(asset) {
+  return (asset.tags || []).some((t) => t.startsWith("model_type:"));
+}
+
+function modelBadge(asset) {
+  for (const t of asset.tags || []) {
+    if (t === "model_type:loras") return "LoRA";
+    if (t === "model_type:checkpoints") return "CKPT";
+    if (t === "model_type:vae") return "VAE";
+    if (t === "model_type:controlnet") return "ControlNet";
+    if (t === "model_type:diffusion_models") return "Diffusion";
+    if (t === "model_type:embeddings") return "Embedding";
+  }
+  return "Model";
+}
+
+// Favorites are the official "favorite" tag, written server-side so they also
+// appear in the official Assets panel. Optimistic UI, reverted on failure.
+async function toggleFavorite(asset) {
+  const tags = asset.tags || (asset.tags = []);
+  const had = tags.includes("favorite");
+  const apply = (on) => {
+    const i = tags.indexOf("favorite");
+    if (on && i < 0) tags.push("favorite");
+    if (!on && i >= 0) tags.splice(i, 1);
+  };
+  apply(!had);
+  updateStarUI(asset);
+  try {
+    const res = await api.fetchApi(`/api/assets/${asset.id}/tags`, {
+      method: had ? "DELETE" : "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ tags: ["favorite"] }),
+    });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+  } catch {
+    apply(had);
+    updateStarUI(asset);
+  }
+}
+
+function updateStarUI(asset) {
+  const isFav = (asset.tags || []).includes("favorite");
+  const label = isFav ? "Remove from favorites (f)" : "Add to favorites (f)";
+  const card = cardsById[asset.id];
+  if (card) {
+    const star = card.querySelector("[data-star]");
+    if (star) {
+      star.textContent = isFav ? "★" : "☆";
+      star.style.color = isFav ? "#fbbf24" : "#a1a1aa";
+      star.title = label;
+    }
+  }
+  if (lightboxEl && lightboxAssetId === asset.id) {
+    const lbStar = lightboxEl.querySelector("[data-lbstar]");
+    if (lbStar) {
+      lbStar.textContent = isFav ? "★" : "☆";
+      lbStar.style.color = isFav ? "#fbbf24" : "#a1a1aa";
+      lbStar.title = label;
+    }
+  }
 }
 
 // --- selection & keyboard ----------------------------------------------------
@@ -384,6 +533,11 @@ function onKeyDown(e) {
       if (sel) openLightbox(sel);
       break;
     }
+    case "f": {
+      const sel = visibleAssets().find((a) => a.id === state.selectedId);
+      if (sel) toggleFavorite(sel);
+      break;
+    }
     default: handled = false;
   }
   if (handled) e.preventDefault();
@@ -411,12 +565,76 @@ function setFit(on) {
 function setFilter(next) {
   state.filter = next;
   localStorage.setItem("assetdock.filter", next);
-  for (const chip of headerEl.querySelectorAll("[data-filter]")) {
-    const on = chip.dataset.filter === next;
-    chip.style.background = on ? "#312e81" : "transparent";
-    chip.style.color = on ? "#f4f4f5" : "#a1a1aa";
-  }
+  renderChips();
   renderCards();
+}
+
+function setMode(next) {
+  if (state.mode === next) return;
+  state.mode = next;
+  localStorage.setItem("assetdock.mode", next);
+  renderTabs();
+  renderChips();
+  resetAndLoad();
+}
+
+function setLibType(next) {
+  if (!Object.hasOwn(LIB_TYPES, next) || state.libType === next) return;
+  state.libType = next;
+  localStorage.setItem("assetdock.libType", next);
+  renderChips();
+  resetAndLoad();
+}
+
+function setFavOnly(on) {
+  on = !!on;
+  if (state.favOnly === on) return;
+  state.favOnly = on;
+  localStorage.setItem("assetdock.fav", on ? "1" : "0");
+  renderChips();
+  resetAndLoad();
+}
+
+function renderTabs() {
+  if (!tabsEl) return;
+  tabsEl.innerHTML = "";
+  const tabBtn = (label, active, fn) => {
+    const b = document.createElement("button");
+    b.textContent = label;
+    b.style.cssText =
+      "border:1px solid #3f3f46;border-radius:4px;" +
+      "background:" + (active ? "#312e81" : "transparent") + ";color:" + (active ? "#f4f4f5" : "#d4d4d8") + ";" +
+      "font-size:11px;font-weight:600;padding:2px 10px;cursor:pointer;";
+    b.onclick = fn;
+    tabsEl.appendChild(b);
+  };
+  tabBtn("Media", state.mode === "media", () => setMode("media"));
+  tabBtn("Library", state.mode === "library", () => setMode("library"));
+}
+
+function renderChips() {
+  if (!chipsEl) return;
+  chipsEl.innerHTML = "";
+  const chip = (label, active, title, fn) => {
+    const b = document.createElement("button");
+    b.textContent = label;
+    if (title) b.title = title;
+    b.style.cssText =
+      "border:1px solid #3f3f46;border-radius:4px;background:" + (active ? "#312e81" : "transparent") +
+      ";color:" + (active ? "#f4f4f5" : "#a1a1aa") + ";font-size:11px;padding:2px 8px;cursor:pointer;";
+    b.onclick = fn;
+    chipsEl.appendChild(b);
+  };
+  if (state.mode === "media") {
+    for (const [id, label] of [["all", "All"], ["image", "Images"], ["video", "Videos"]]) {
+      chip(label, state.filter === id, null, () => setFilter(id));
+    }
+  } else {
+    for (const id of Object.keys(LIB_TYPES)) {
+      chip(LIB_TYPES[id].label, state.libType === id, null, () => setLibType(id));
+    }
+  }
+  chip("★ Starred", state.favOnly, "Only favorites (server-side)", () => setFavOnly(!state.favOnly));
 }
 
 // --- chrome -----------------------------------------------------------------
@@ -433,18 +651,11 @@ function buildHeader() {
   countEl = document.createElement("span");
   countEl.style.cssText = "font-size:11px;color:#71717a;font-family:" + MONO + ";";
 
-  const chips = document.createElement("div");
-  chips.style.cssText = "display:flex;gap:4px;margin-left:8px;";
-  for (const [id, label] of [["all", "All"], ["image", "Images"], ["video", "Videos"]]) {
-    const chip = document.createElement("button");
-    chip.textContent = label;
-    chip.dataset.filter = id;
-    chip.style.cssText =
-      "border:1px solid #3f3f46;border-radius:4px;background:transparent;color:#a1a1aa;" +
-      "font-size:11px;padding:2px 8px;cursor:pointer;";
-    chip.onclick = () => setFilter(id);
-    chips.appendChild(chip);
-  }
+  tabsEl = document.createElement("div");
+  tabsEl.style.cssText = "display:flex;gap:4px;margin-left:4px;";
+
+  chipsEl = document.createElement("div");
+  chipsEl.style.cssText = "display:flex;gap:4px;margin-left:8px;";
 
   // Cards-per-row stepper: how many columns the wrapping grid uses.
   const colsWrap = document.createElement("div");
@@ -502,7 +713,9 @@ function buildHeader() {
     "font-size:12px;padding:2px 10px;cursor:pointer;";
   close.onclick = () => setOpen(false);
 
-  head.append(title, countEl, chips, colsWrap, fitEl, spacer, refresh, close);
+  head.append(title, countEl, tabsEl, chipsEl, colsWrap, fitEl, spacer, refresh, close);
+  renderTabs();
+  renderChips();
   return head;
 }
 
@@ -661,11 +874,21 @@ function openLightbox(asset) {
   openTab.rel = "noopener";
   openTab.textContent = "open original ↗";
   openTab.style.cssText = "color:#818cf8;font-size:11px;text-decoration:none;white-space:nowrap;";
+  const lbStar = document.createElement("button");
+  lbStar.dataset.lbstar = "1";
+  const lbFav = (asset.tags || []).includes("favorite");
+  lbStar.textContent = lbFav ? "★" : "☆";
+  lbStar.title = lbFav ? "Remove from favorites (f)" : "Add to favorites (f)";
+  lbStar.style.cssText =
+    "border:1px solid #3f3f46;border-radius:4px;background:#18181b;color:" +
+    (lbFav ? "#fbbf24" : "#a1a1aa") + ";font-size:14px;padding:2px 10px;cursor:pointer;";
+  lbStar.onclick = () => toggleFavorite(asset);
   bar.append(
     navBtn("‹", "Previous (←)", () => lightboxNavigate(-1)),
     name,
     meta,
     openTab,
+    lbStar,
     navBtn("›", "Next (→)", () => lightboxNavigate(1))
   );
 

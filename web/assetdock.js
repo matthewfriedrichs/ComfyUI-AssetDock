@@ -23,10 +23,12 @@ import { api } from "../../scripts/api.js";
 // the dock parses the embedded PNG tEXt chunks client-side (newest images
 // first, capped, cached in memory). No server or custom-node changes needed.
 //
-// Drag-out: model cards are draggable. Dropping one on the canvas creates the
-// matching loader node (LoraLoader/VAELoader/…) with the file pre-selected;
-// dropping a LoRA on a BetterTextBox textarea inserts its @lora(...) directive
-// (native HTML5 text drop). Fresh outputs: the assets DB indexes files
+// Drag-out: every library card is draggable. Dropping one on the canvas creates
+// the matching loader node (LoraLoader/CLIPLoader/UpscaleModelLoader/…) with
+// the file pre-selected; assets without a known loader still drag their path,
+// and a LoRA drag carries its @lora(...) directive (native HTML5 text drop into
+// a BetterTextBox textarea). Right-click → Copy path / Copy full path for
+// specialized loaders. Fresh outputs: the assets DB indexes files
 // asynchronously, so after the queue drains the dock retries its refresh until
 // the asset total grows.
 //
@@ -69,6 +71,9 @@ const LOADER_NODES = {
   "model_type:vae": { type: "VAELoader", widget: "vae_name" },
   "model_type:controlnet": { type: "ControlNetLoader", widget: "control_net_name" },
   "model_type:diffusion_models": { type: "UNETLoader", widget: "unet_name" },
+  "model_type:text_encoders": { type: "CLIPLoader", widget: "clip_name" },
+  "model_type:clip_vision": { type: "CLIPVisionLoader", widget: "clip_name" },
+  "model_type:upscale_models": { type: "UpscaleModelLoader", widget: "model_name" },
 };
 
 const state = {
@@ -370,7 +375,8 @@ function buildCard(asset) {
     "border:1px solid #3f3f46;border-radius:6px;overflow:hidden;background:#101012;" +
     "position:relative;display:flex;flex-direction:column;min-width:0;";
   card.title =
-    `${asset.display_name || asset.name}\n${fmtTime(asset.created_at)}\n${fmtSize(asset.size)}`;
+    `${asset.display_name || asset.name}\n${fmtTime(asset.created_at)}\n${fmtSize(asset.size)}` +
+    (model ? "\nDrag out · right-click to copy path" : "");
   card.onclick = () => {
     selectAsset(asset.id, false);
     if (!model) openLightbox(asset);
@@ -390,18 +396,24 @@ function buildCard(asset) {
     toggleFavorite(asset);
   };
 
-  if (loaderMappingFor(asset)) {
+  if (model) {
+    // Every library card is draggable: LoRAs carry an @lora directive (so a
+    // drop on a BetterTextBox textarea inserts it at the caret); other models
+    // carry their path, ready to drop into any loader widget. Right-click
+    // copies the path for specialized loaders.
     card.draggable = true;
     card.addEventListener("dragstart", (e) => {
       dockDragAsset = asset;
       e.dataTransfer.effectAllowed = "copy";
-      // LoRAs carry an @lora directive as text so dropping on a BetterTextBox
-      // textarea inserts it natively at the caret.
       const isLora = (asset.tags || []).includes("model_type:loras");
       e.dataTransfer.setData(
         "text/plain",
-        isLora ? loraDirectiveText(asset) : asset.name
+        isLora ? loraDirectiveText(asset) : asset.loader_path || asset.name
       );
+    });
+    card.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      showAssetMenu(asset, e.clientX, e.clientY);
     });
   }
 
@@ -772,7 +784,11 @@ function onDockDrop(e) {
 
 function createLoaderNodeFor(asset, clientX, clientY) {
   const mapping = loaderMappingFor(asset);
-  if (!mapping || !app.graph || !app.canvas || !window.LiteGraph) return;
+  if (!mapping) {
+    toast("No loader node for this asset — right-click → Copy path");
+    return;
+  }
+  if (!app.graph || !app.canvas || !window.LiteGraph) return;
   const graph = app.graph;
   const canvas = app.canvas;
 
@@ -825,6 +841,99 @@ function viewportCenterPos() {
   ];
 }
 
+// --- context menu, clipboard, toast -----------------------------------------
+
+let menuEl = null;
+let toastTimer = null;
+
+function showAssetMenu(asset, x, y) {
+  closeAssetMenu();
+  menuEl = document.createElement("div");
+  menuEl.style.cssText =
+    "position:fixed;z-index:" + (DOCK_Z + 500) + ";background:#18181b;border:1px solid #3f3f46;" +
+    "border-radius:6px;box-shadow:0 6px 20px rgba(0,0,0,.5);padding:4px;min-width:160px;";
+  const item = (label, fn) => {
+    const b = document.createElement("button");
+    b.textContent = label;
+    b.style.cssText =
+      "display:block;width:100%;text-align:left;border:none;background:transparent;color:#d4d4d8;" +
+      "font-size:11px;padding:5px 10px;cursor:pointer;border-radius:4px;";
+    b.onmouseenter = () => (b.style.background = "#27272a");
+    b.onmouseleave = () => (b.style.background = "transparent");
+    b.onclick = () => {
+      closeAssetMenu();
+      fn();
+    };
+    menuEl.appendChild(b);
+  };
+  item("Copy path", () => copyText(asset.loader_path || asset.name, "path"));
+  const fullPath = (asset.metadata || {}).file_path;
+  if (fullPath) item("Copy full path", () => copyText(fullPath, "full path"));
+  menuEl.style.left = Math.max(4, Math.min(x, window.innerWidth - 180)) + "px";
+  menuEl.style.top = Math.max(4, Math.min(y, window.innerHeight - 90)) + "px";
+  document.body.appendChild(menuEl);
+  document.addEventListener("mousedown", onMenuOutside, true);
+}
+
+function closeAssetMenu() {
+  if (!menuEl) return;
+  menuEl.remove();
+  menuEl = null;
+  document.removeEventListener("mousedown", onMenuOutside, true);
+}
+
+function onMenuOutside(e) {
+  if (menuEl && !menuEl.contains(e.target)) closeAssetMenu();
+}
+
+async function copyText(text, what) {
+  if (!text) {
+    toast("Nothing to copy");
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(`Copied ${what}: ${text}`);
+  } catch {
+    // Fallback for contexts where the async clipboard API is unavailable.
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.cssText = "position:fixed;left:-9999px;top:0;";
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try {
+      ok = document.execCommand("copy");
+    } catch {
+      ok = false;
+    }
+    ta.remove();
+    toast(ok ? `Copied ${what}: ${text}` : "Copy failed — clipboard unavailable");
+  }
+}
+
+function toast(msg) {
+  let el = document.getElementById("assetdock-toast");
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "assetdock-toast";
+    el.style.cssText =
+      "position:fixed;left:50%;transform:translateX(-50%);z-index:" + (DOCK_Z + 600) + ";" +
+      "background:#18181b;color:#e4e4e7;border:1px solid #3f3f46;border-radius:6px;" +
+      "padding:6px 14px;font-size:11px;font-family:" + MONO + ";" +
+      "box-shadow:0 4px 14px rgba(0,0,0,.45);pointer-events:none;white-space:nowrap;" +
+      "max-width:80vw;overflow:hidden;text-overflow:ellipsis;transition:opacity .3s;";
+    document.body.appendChild(el);
+  }
+  el.style.bottom = (state.open ? PANEL_HEIGHT + 14 : 14) + "px";
+  el.textContent = msg;
+  el.style.opacity = "1";
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    el.style.opacity = "0";
+  }, 1800);
+}
+
 // --- selection & keyboard ----------------------------------------------------
 
 function applySelection() {
@@ -861,6 +970,13 @@ function pageStep() {
 }
 
 function onKeyDown(e) {
+  if (menuEl) {
+    if (e.key === "Escape") {
+      closeAssetMenu();
+      e.preventDefault();
+    }
+    return;
+  }
   if (lightboxEl) return; // the lightbox has its own key handler
   if (!state.open) return;
   const t = e.target;

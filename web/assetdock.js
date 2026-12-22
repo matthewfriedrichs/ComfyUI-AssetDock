@@ -25,18 +25,10 @@ import { api } from "../../scripts/api.js";
 //
 // Drag-out: every library card is draggable. Dropping one on the canvas creates
 // the matching loader node (LoraLoader/CLIPLoader/UpscaleModelLoader/…) with
-// the file pre-selected; assets without a known loader still drag their path,
-// and a LoRA drag carries its @lora(...) directive (native HTML5 text drop into
-// a BetterTextBox textarea). Right-click → Copy path / Copy full path for
-// specialized loaders. Fresh outputs: the assets DB indexes files
-// asynchronously, so after the queue drains the dock retries its refresh until
-// the asset total grows.
-//
-// Reuse settings: every output embeds the BetterTextBox prompt + seed that
-// produced it (in the PNG's API-format `prompt` chunk, directives intact). The
-// ↻ button on a card — or in the lightbox — restores those settings into the
-// live BetterTextBox node, so any image becomes a starting point for the next
-// run. Client-side only; the dock locates the node by type and sets widgets.
+// the file pre-selected; assets without a known loader still drag their path.
+// Right-click → Copy path / Copy full path for specialized loaders. Fresh
+// outputs: the assets DB indexes files asynchronously, so after the queue
+// drains the dock retries its refresh until the asset total grows.
 //
 // Keyboard (dock open, lightbox closed): left/right move one card, up/down one
 // row, PageUp/PageDown jump a viewport page, Home/End jump to the ends, Enter
@@ -403,36 +395,15 @@ function buildCard(asset) {
     toggleFavorite(asset);
   };
 
-  // Media cards get a "reuse settings" shortcut (top-right): restores this
-  // image's embedded prompt + seed into the live BetterTextBox node.
-  let reuseBtn = null;
-  if (!model) {
-    reuseBtn = document.createElement("button");
-    reuseBtn.textContent = "↻";
-    reuseBtn.title = "Reuse these settings (prompt + seed) in BetterTextBox";
-    reuseBtn.style.cssText =
-      "position:absolute;top:4px;right:4px;z-index:2;border:none;background:rgba(0,0,0,.55);" +
-      "color:#a1a1aa;border-radius:4px;padding:1px 6px;font-size:13px;line-height:1.4;cursor:pointer;";
-    reuseBtn.onclick = (e) => {
-      e.stopPropagation();
-      reuseSettings(asset);
-    };
-  }
-
   if (model) {
-    // Every library card is draggable: LoRAs carry an @lora directive (so a
-    // drop on a BetterTextBox textarea inserts it at the caret); other models
-    // carry their path, ready to drop into any loader widget. Right-click
-    // copies the path for specialized loaders.
+    // Every library card is draggable and carries its loader path, ready to
+    // drop into any loader widget. Right-click copies the path for
+    // specialized loaders.
     card.draggable = true;
     card.addEventListener("dragstart", (e) => {
       dockDragAsset = asset;
       e.dataTransfer.effectAllowed = "copy";
-      const isLora = (asset.tags || []).includes("model_type:loras");
-      e.dataTransfer.setData(
-        "text/plain",
-        isLora ? loraDirectiveText(asset) : asset.loader_path || asset.name
-      );
+      e.dataTransfer.setData("text/plain", asset.loader_path || asset.name);
     });
     card.addEventListener("contextmenu", (e) => {
       e.preventDefault();
@@ -497,7 +468,6 @@ function buildCard(asset) {
   cap.textContent = asset.display_name || asset.name;
 
   card.append(star, thumb, cap);
-  if (reuseBtn) card.appendChild(reuseBtn);
   return card;
 }
 
@@ -743,9 +713,8 @@ function updateSearchPlaceholder() {
 // Model cards are draggable. Dropping one on the graph canvas creates the
 // matching loader node with the file pre-selected — mirroring the frontend's
 // own addNodeAt (addNodeMenu.ts): LiteGraph.createNode with targetGraph,
-// position, attach, change-tracked. Dropping a LoRA on a BetterTextBox
-// textarea inserts its @lora(...) directive instead (native HTML5 text drop;
-// the textarea keeps default behavior because we only intercept canvas drops).
+// position, attach, change-tracked. The drag also carries the loader path as
+// text, so it can be dropped into any text/path widget.
 
 let dockDragAsset = null;
 
@@ -772,14 +741,6 @@ function pickLoaderValue(widget, asset) {
     }
   }
   return candidates[0] || "";
-}
-
-function loraDirectiveText(asset) {
-  const base = String(asset.loader_path || asset.name || "").replace(
-    /\.safetensors$/i,
-    ""
-  );
-  return `@lora(${base}, 1.0)`;
 }
 
 function onDockDragEnd() {
@@ -956,112 +917,6 @@ function toast(msg) {
   toastTimer = setTimeout(() => {
     el.style.opacity = "0";
   }, 1800);
-}
-
-// --- reuse settings (seed replay) --------------------------------------------
-//
-// Every generated image embeds the BetterTextBox settings that produced it in
-// its PNG `prompt` tEXt chunk (API format) — including the RAW prompt string
-// with all @directives intact, plus seed and on_missing_lora. "Reuse" reads
-// that back and restores it into the live BetterTextBox node, so any output
-// becomes a starting point for the next iteration. Fully client-side: the dock
-// never touches BetterTextBox internals, it just locates the node by type and
-// sets its widgets. The snapshot chunk (better_textbox_snapshots) holds only
-// RESOLVED text, so it is not used here.
-
-const btbSettingsCache = new Map(); // asset id -> {prompt, seed, on_missing_lora} | null
-
-async function extractBtbSettings(asset) {
-  if (btbSettingsCache.has(asset.id)) return btbSettingsCache.get(asset.id);
-  let settings = null;
-  try {
-    const res = await api.fetchApi(asset.preview_url);
-    if (res.ok) {
-      const bytes = new Uint8Array(await res.arrayBuffer());
-      for (const chunk of pngTextChunks(bytes)) {
-        if (chunk.keyword !== "prompt") continue;
-        let apiPrompt;
-        try {
-          apiPrompt = JSON.parse(chunk.value);
-        } catch {
-          continue; // not JSON: no structured BetterTextBox inputs
-        }
-        for (const node of Object.values(apiPrompt)) {
-          if (node && node.class_type === "BetterTextBox") {
-            const inp = node.inputs || {};
-            settings = {
-              prompt: typeof inp.prompt === "string" ? inp.prompt : null,
-              seed: typeof inp.seed === "number" ? inp.seed : null,
-              on_missing_lora:
-                typeof inp.on_missing_lora === "string" ? inp.on_missing_lora : null,
-            };
-            break;
-          }
-        }
-        break; // the first prompt chunk is all we need
-      }
-    }
-  } catch {
-    settings = null; // unreachable file
-  }
-  btbSettingsCache.set(asset.id, settings);
-  return settings;
-}
-
-// The BetterTextBox node to restore into: the selected node when it is a
-// BetterTextBox, otherwise the first one in the graph.
-function findBtbNode() {
-  if (!app.graph) return null;
-  const nodes = app.graph._nodes || [];
-  const selected = nodes.find((n) => n.selected && n.type === "BetterTextBox");
-  return selected || nodes.find((n) => n.type === "BetterTextBox") || null;
-}
-
-function setNodeWidget(node, name, value) {
-  const w = (node.widgets || []).find((x) => x.name === name);
-  if (!w) return false;
-  w.value = value;
-  if (w.inputEl) w.inputEl.value = String(value);
-  return true;
-}
-
-async function reuseSettings(asset) {
-  const settings = await extractBtbSettings(asset);
-  if (!settings || (settings.prompt == null && settings.seed == null)) {
-    toast("No BetterTextBox settings embedded in this image");
-    return;
-  }
-  const node = findBtbNode();
-  if (!node) {
-    toast("No BetterTextBox node in the current graph");
-    return;
-  }
-  const graph = app.graph;
-  graph.beforeChange?.();
-  let applied = false;
-  try {
-    if (settings.prompt != null) {
-      applied = setNodeWidget(node, "prompt", settings.prompt) || applied;
-    }
-    if (settings.seed != null) {
-      applied = setNodeWidget(node, "seed", settings.seed) || applied;
-    }
-    if (settings.on_missing_lora != null) {
-      applied =
-        setNodeWidget(node, "on_missing_lora", settings.on_missing_lora) || applied;
-    }
-  } finally {
-    graph.afterChange?.();
-  }
-  if (applied) {
-    graph.setDirtyCanvas?.(true, true);
-    toast(
-      "Reused prompt" + (settings.seed != null ? ` · seed ${settings.seed}` : "") +
-        " into BetterTextBox"
-    );
-  } else {
-    toast("BetterTextBox node has no prompt/seed widgets");
-  }
 }
 
 // --- selection & keyboard ----------------------------------------------------
@@ -1530,20 +1385,12 @@ function openLightbox(asset) {
     "border:1px solid #3f3f46;border-radius:4px;background:#18181b;color:" +
     (lbFav ? "#fbbf24" : "#a1a1aa") + ";font-size:14px;padding:2px 10px;cursor:pointer;";
   lbStar.onclick = () => toggleFavorite(asset);
-  const lbReuse = document.createElement("button");
-  lbReuse.textContent = "↻ Reuse";
-  lbReuse.title = "Restore this image's prompt + seed into BetterTextBox";
-  lbReuse.style.cssText =
-    "border:1px solid #3f3f46;border-radius:4px;background:#18181b;color:#a1a1aa;" +
-    "font-size:11px;padding:3px 10px;cursor:pointer;white-space:nowrap;";
-  lbReuse.onclick = () => reuseSettings(asset);
   bar.append(
     navBtn("‹", "Previous (←)", () => lightboxNavigate(-1)),
     name,
     meta,
     openTab,
     lbStar,
-    lbReuse,
     navBtn("›", "Next (→)", () => lightboxNavigate(1))
   );
 

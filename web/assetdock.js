@@ -18,6 +18,11 @@ import { api } from "../../scripts/api.js";
 // tag via POST/DELETE /api/assets/{id}/tags, so they also show in the
 // official Assets panel.
 //
+// Search: Library mode searches model names server-side (name_contains).
+// Media mode searches prompt content — the API doesn't index prompt text, so
+// the dock parses the embedded PNG tEXt chunks client-side (newest images
+// first, capped, cached in memory). No server or custom-node changes needed.
+//
 // Keyboard (dock open, lightbox closed): left/right move one card, up/down one
 // row, PageUp/PageDown jump a viewport page, Home/End jump to the ends, Enter
 // opens the lightbox. In the lightbox, left/right step through the list.
@@ -35,6 +40,9 @@ const CARD_BORDER = 2; // 1px border top + bottom
 const CARD_H_TOTAL = CARD_H + CAPTION_H + CARD_BORDER;
 const GAP = 8; // grid gap, matches cardsEl gap
 const SCROLL_MARGIN = 320; // px from the bottom that triggers the next page
+const PROMPT_SCAN_MAX = 300; // newest images scanned for prompt search
+const PROMPT_CONCURRENCY = 8; // parallel PNG fetches while scanning
+const SEARCH_DEBOUNCE_MS = 350;
 const COLS_MIN = 2;
 const COLS_MAX = 24;
 const SEL_OUTLINE = "2px solid #818cf8";
@@ -57,6 +65,7 @@ const state = {
     ? localStorage.getItem("assetdock.libType")
     : "loras",
   favOnly: localStorage.getItem("assetdock.fav") === "1",
+  query: "", // search text (not persisted)
   assets: [],
   seenIds: new Set(),
   selectedId: null,
@@ -86,6 +95,8 @@ let colsEl = null;
 let fitEl = null;
 let chipsEl = null;
 let tabsEl = null;
+let searchEl = null;
+let searchStatusEl = null;
 let cardsById = {};
 let sentinelEl = null;
 
@@ -126,6 +137,9 @@ function buildListUrl(afterCursor) {
   if (isLib) tags.push(LIB_TYPES[state.libType].tag);
   if (state.favOnly) tags.push("favorite");
   if (tags.length) url += "&tags_all=" + encodeURIComponent(tags.join(","));
+  if (isLib && state.query) {
+    url += "&name_contains=" + encodeURIComponent(state.query);
+  }
   if (afterCursor) url += "&after=" + encodeURIComponent(afterCursor);
   return url;
 }
@@ -229,6 +243,7 @@ function addAssets(items, { prepend }) {
     for (const asset of fresh) appendCard(asset); // hot path: incremental
   }
   updateCount();
+  if (state.mode === "media" && state.query) startPromptScan();
   return fresh.length;
 }
 
@@ -268,8 +283,13 @@ function hideSentinel() {
 
 function visibleAssets() {
   if (state.mode !== "media") return state.assets; // already server-filtered
-  if (state.filter === "all") return state.assets;
-  return state.assets.filter((a) => mediaKind(a) === state.filter);
+  let list = state.assets;
+  if (state.query) {
+    const q = state.query.toLowerCase();
+    list = list.filter((a) => (promptCache.get(a.id) || "").toLowerCase().includes(q));
+  }
+  if (state.filter === "all") return list;
+  return list.filter((a) => mediaKind(a) === state.filter);
 }
 
 function updateCount(list) {
@@ -290,6 +310,11 @@ function showEmpty() {
     empty.textContent = "No favorites yet — star something with ☆ (or press f).";
   } else if (state.mode === "library") {
     empty.textContent = `No ${LIB_TYPES[state.libType].label.toLowerCase()} found.`;
+  } else if (state.mode === "media" && state.query) {
+    empty.textContent = `No images match "${state.query}" (searched latest ${Math.min(
+      state.assets.length,
+      PROMPT_SCAN_MAX
+    )}).`;
   } else {
     empty.textContent = state.assets.length
       ? "No assets match this filter yet."
@@ -472,6 +497,180 @@ function updateStarUI(asset) {
   }
 }
 
+// --- search ------------------------------------------------------------------
+
+// Library mode: the official API filters names server-side via name_contains
+// (see buildListUrl). Media mode: prompt content search — the assets API
+// doesn't index prompt text, so we parse the PNG tEXt chunks ourselves. Only
+// the newest PROMPT_SCAN_MAX images are scanned; parsed blobs are cached in
+// memory for the session. Everything stays client-side.
+
+const promptCache = new Map(); // asset id -> searchable blob ("" = no metadata)
+const promptInflight = new Set();
+let promptGen = 0; // bumped to cancel in-flight scans (query/mode change)
+let scanTicks = 0;
+let searchTimer = null;
+
+function promptCandidates() {
+  return state.assets
+    .filter((a) => mediaKind(a) === "image")
+    .slice(0, PROMPT_SCAN_MAX);
+}
+
+function startPromptScan() {
+  const gen = ++promptGen;
+  const scanLoop = async () => {
+    for (;;) {
+      if (gen !== promptGen) return;
+      const asset = promptCandidates().find(
+        (a) => !promptCache.has(a.id) && !promptInflight.has(a.id)
+      );
+      if (!asset) return;
+      promptInflight.add(asset.id);
+      try {
+        promptCache.set(asset.id, await fetchPromptBlob(asset));
+      } catch {
+        promptCache.set(asset.id, ""); // unreachable file: treated as no match
+      } finally {
+        promptInflight.delete(asset.id);
+      }
+      if (++scanTicks % 10 === 0) {
+        updateSearchStatus();
+        renderCards(); // show matches progressively
+      }
+    }
+  };
+  const workers = [];
+  const n = Math.min(PROMPT_CONCURRENCY, promptCandidates().length);
+  for (let i = 0; i < n; i++) workers.push(scanLoop());
+  Promise.all(workers).then(() => {
+    if (gen !== promptGen) return;
+    updateSearchStatus();
+    renderCards();
+  });
+}
+
+async function fetchPromptBlob(asset) {
+  const res = await api.fetchApi(asset.preview_url);
+  if (!res.ok) return "";
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  const parts = [];
+  for (const chunk of pngTextChunks(bytes)) {
+    if (chunk.keyword === "prompt") {
+      try {
+        collectPromptStrings(JSON.parse(chunk.value), parts, 0);
+      } catch {
+        collectPromptStrings(chunk.value, parts, 0); // not JSON: search raw
+      }
+    }
+  }
+  return parts.join("\n");
+}
+
+// Walk PNG chunks and collect tEXt keyword/value pairs. Text is UTF-8 when
+// that decodes cleanly, latin1 otherwise (what most encoders emit).
+function pngTextChunks(bytes) {
+  const out = [];
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let off = 8; // skip PNG signature
+  while (off + 8 <= bytes.byteLength) {
+    const len = dv.getUint32(off);
+    const type = String.fromCharCode(
+      bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7]
+    );
+    const dataStart = off + 8;
+    if (dataStart + len > bytes.byteLength) break; // truncated file
+    if (type === "tEXt") {
+      const chunk = bytes.subarray(dataStart, dataStart + len);
+      let z = 0;
+      while (z < chunk.length && chunk[z] !== 0) z++;
+      const keyword = new TextDecoder("latin1").decode(chunk.subarray(0, z));
+      const raw = chunk.subarray(z + 1);
+      let value;
+      try {
+        value = new TextDecoder("utf-8", { fatal: true }).decode(raw);
+      } catch {
+        value = new TextDecoder("latin1").decode(raw);
+      }
+      out.push({ keyword, value });
+    } else if (type === "iEND") {
+      break;
+    }
+    off = dataStart + len + 4; // skip CRC
+  }
+  return out;
+}
+
+// Recursively collect every meaningful string from the embedded API prompt
+// (widget texts, directives, filenames…) so searches match prompt content
+// without any knowledge of specific node types.
+function collectPromptStrings(value, out, depth) {
+  if (depth > 12 || out.length > 400) return;
+  if (typeof value === "string") {
+    if (value.length >= 2) out.push(value);
+  } else if (Array.isArray(value)) {
+    for (const v of value) collectPromptStrings(v, out, depth + 1);
+  } else if (value && typeof value === "object") {
+    for (const k of Object.keys(value)) {
+      if (k === "class_type" || k === "_meta") continue; // structural noise
+      collectPromptStrings(value[k], out, depth + 1);
+    }
+  }
+}
+
+function updateSearchStatus() {
+  if (!searchStatusEl) return;
+  if (!state.query || state.mode !== "media") {
+    searchStatusEl.textContent = "";
+    return;
+  }
+  const candidates = promptCandidates();
+  const scanned = candidates.filter((a) => promptCache.has(a.id)).length;
+  if (scanned < candidates.length) {
+    searchStatusEl.textContent = `scanning ${scanned}/${candidates.length}…`;
+    return;
+  }
+  const q = state.query.toLowerCase();
+  const matches = candidates.filter(
+    (a) => (promptCache.get(a.id) || "").toLowerCase().includes(q)
+  ).length;
+  searchStatusEl.textContent = matches
+    ? `${matches} match${matches === 1 ? "" : "es"} in latest ${candidates.length}`
+    : `no matches in latest ${candidates.length}`;
+}
+
+function onSearchInput() {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(
+    () => applySearch(searchEl.value.trim()),
+    SEARCH_DEBOUNCE_MS
+  );
+}
+
+function applySearch(q) {
+  if (state.query === q) return;
+  state.query = q;
+  if (state.mode === "library") {
+    resetAndLoad(); // server-side name_contains
+    return;
+  }
+  if (q) {
+    startPromptScan();
+  } else {
+    promptGen++; // cancel any in-flight scan
+  }
+  updateSearchStatus();
+  renderCards();
+}
+
+function updateSearchPlaceholder() {
+  if (!searchEl) return;
+  searchEl.placeholder =
+    state.mode === "library"
+      ? "Search LoRA / model names…"
+      : "Search prompts in images…";
+}
+
 // --- selection & keyboard ----------------------------------------------------
 
 function applySelection() {
@@ -575,7 +774,11 @@ function setMode(next) {
   localStorage.setItem("assetdock.mode", next);
   renderTabs();
   renderChips();
+  updateSearchPlaceholder();
   resetAndLoad();
+  // Keep an active query meaningful across the switch: media searches prompts.
+  if (state.mode === "media" && state.query) startPromptScan();
+  updateSearchStatus();
 }
 
 function setLibType(next) {
@@ -657,6 +860,47 @@ function buildHeader() {
   chipsEl = document.createElement("div");
   chipsEl.style.cssText = "display:flex;gap:4px;margin-left:8px;";
 
+  searchEl = document.createElement("input");
+  searchEl.type = "text";
+  searchEl.placeholder =
+    state.mode === "library" ? "Search LoRA / model names…" : "Search prompts in images…";
+  searchEl.style.cssText =
+    "width:190px;background:#101012;border:1px solid #3f3f46;border-radius:4px;" +
+    "color:#e4e4e7;font-size:11px;padding:3px 8px;outline:none;";
+  searchEl.addEventListener("input", onSearchInput);
+  searchEl.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      clearTimeout(searchTimer);
+      applySearch(searchEl.value.trim());
+    } else if (e.key === "Escape") {
+      searchEl.value = "";
+      clearTimeout(searchTimer);
+      applySearch("");
+      searchEl.blur();
+    }
+  });
+
+  const searchClear = document.createElement("button");
+  searchClear.textContent = "✕";
+  searchClear.title = "Clear search";
+  searchClear.style.cssText =
+    "border:1px solid #3f3f46;border-radius:4px;background:transparent;color:#a1a1aa;" +
+    "font-size:11px;padding:2px 7px;cursor:pointer;";
+  searchClear.onclick = () => {
+    searchEl.value = "";
+    clearTimeout(searchTimer);
+    applySearch("");
+  };
+
+  const searchWrap = document.createElement("div");
+  searchWrap.style.cssText = "display:flex;align-items:center;gap:4px;margin-left:8px;";
+  searchWrap.append(searchEl, searchClear);
+
+  searchStatusEl = document.createElement("span");
+  searchStatusEl.style.cssText =
+    "font-size:11px;color:#71717a;font-family:" + MONO + ";white-space:nowrap;";
+
   // Cards-per-row stepper: how many columns the wrapping grid uses.
   const colsWrap = document.createElement("div");
   colsWrap.style.cssText = "display:flex;align-items:center;gap:4px;margin-left:8px;";
@@ -713,7 +957,10 @@ function buildHeader() {
     "font-size:12px;padding:2px 10px;cursor:pointer;";
   close.onclick = () => setOpen(false);
 
-  head.append(title, countEl, tabsEl, chipsEl, colsWrap, fitEl, spacer, refresh, close);
+  head.append(
+    title, countEl, tabsEl, chipsEl, searchWrap, searchStatusEl,
+    colsWrap, fitEl, spacer, refresh, close
+  );
   renderTabs();
   renderChips();
   return head;

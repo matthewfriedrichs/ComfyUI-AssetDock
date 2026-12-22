@@ -23,12 +23,14 @@ import { api } from "../../scripts/api.js";
 // the dock parses the embedded PNG tEXt chunks client-side (newest images
 // first, capped, cached in memory). No server or custom-node changes needed.
 //
-// Drag-out: every library card is draggable. Dropping one on the canvas creates
+// Drag-out: every card is draggable. Dropping a model on the canvas creates
 // the matching loader node (LoraLoader/CLIPLoader/UpscaleModelLoader/…) with
-// the file pre-selected; assets without a known loader still drag their path.
-// Right-click → Copy path / Copy full path for specialized loaders. Fresh
-// outputs: the assets DB indexes files asynchronously, so after the queue
-// drains the dock retries its refresh until the asset total grows.
+// the file pre-selected; dropping an image/video copies it into input/ (via
+// /upload/image, hash-deduped) and creates a LoadImage/LoadVideo with it, so
+// outputs can feed img2img chains. Assets without a known loader still drag
+// their path. Right-click → Copy path / Copy full path for specialized
+// loaders. Fresh outputs: the assets DB indexes files asynchronously, so after
+// the queue drains the dock retries its refresh until the asset total grows.
 //
 // Metadata inspector: the ℹ button on a card (or in the lightbox) opens an
 // overlay showing how the image was made — seed, text content, and the raw
@@ -415,16 +417,16 @@ function buildCard(asset) {
     };
   }
 
+  // All cards are draggable, carrying their filename/path as text (droppable
+  // into any text/path widget). Models also get a right-click copy-path menu;
+  // media drops are intercepted on the canvas and become image/video loads.
+  card.draggable = true;
+  card.addEventListener("dragstart", (e) => {
+    dockDragAsset = asset;
+    e.dataTransfer.effectAllowed = "copy";
+    e.dataTransfer.setData("text/plain", asset.loader_path || asset.name);
+  });
   if (model) {
-    // Every library card is draggable and carries its loader path, ready to
-    // drop into any loader widget. Right-click copies the path for
-    // specialized loaders.
-    card.draggable = true;
-    card.addEventListener("dragstart", (e) => {
-      dockDragAsset = asset;
-      e.dataTransfer.effectAllowed = "copy";
-      e.dataTransfer.setData("text/plain", asset.loader_path || asset.name);
-    });
     card.addEventListener("contextmenu", (e) => {
       e.preventDefault();
       showAssetMenu(asset, e.clientX, e.clientY);
@@ -785,7 +787,11 @@ function onDockDrop(e) {
   if (!e.target || e.target.id !== "graph-canvas") return; // native text drop
   e.preventDefault();
   e.stopPropagation();
-  createLoaderNodeFor(asset, e.clientX, e.clientY);
+  if (isModelAsset(asset)) {
+    createLoaderNodeFor(asset, e.clientX, e.clientY);
+  } else {
+    copyAndLoadMedia(asset, e.clientX, e.clientY);
+  }
 }
 
 function createLoaderNodeFor(asset, clientX, clientY) {
@@ -845,6 +851,94 @@ function viewportCenterPos() {
     (-ds.offset[0] + el.width / 2) / ds.scale,
     (-ds.offset[1] + el.height / 2) / ds.scale,
   ];
+}
+
+// Dragging a media card onto the canvas copies the file into input/ via the
+// official /upload/image endpoint and creates a LoadImage/LoadVideo node with
+// it selected, so generated outputs can feed img2img / upscale chains. The
+// upload is hash-deduped server-side: re-dragging the same image is a no-op.
+// The copy is required because LoadImage/LoadVideo only read input/, while
+// outputs live in output/ and temp/.
+
+async function copyAssetToInput(asset) {
+  try {
+    const res = await api.fetchApi(asset.preview_url);
+    if (!res.ok) return null;
+    const blob = await res.blob();
+    const fd = new FormData();
+    fd.append("image", blob, asset.name);
+    fd.append("type", "input");
+    // No `overwrite` field: the endpoint dedupes by content hash, so dragging
+    // the same image again returns the existing name instead of duplicating.
+    const up = await api.fetchApi("/upload/image", {
+      method: "POST",
+      body: fd,
+    });
+    if (!up.ok) return null;
+    return await up.json();
+  } catch {
+    return null;
+  }
+}
+
+async function copyAndLoadMedia(asset, clientX, clientY) {
+  const kind = mediaKind(asset);
+  if (kind !== "image" && kind !== "video") {
+    toast("No loader node for this media type");
+    return;
+  }
+  const type = kind === "video" ? "LoadVideo" : "LoadImage";
+  const widget = kind === "video" ? "file" : "image";
+  toast(`Copying ${asset.name} to input/…`);
+  const uploaded = await copyAssetToInput(asset);
+  if (!uploaded || !uploaded.name) {
+    toast("Copy to input/ failed");
+    return;
+  }
+  const value = uploaded.subfolder
+    ? `${uploaded.subfolder}/${uploaded.name}`
+    : uploaded.name;
+  createMediaLoaderNode(type, widget, value, clientX, clientY);
+  toast(`Copied to input/ · created ${type}`);
+}
+
+function createMediaLoaderNode(type, widgetName, value, clientX, clientY) {
+  if (!app.graph || !app.canvas || !window.LiteGraph) return;
+  const graph = app.graph;
+  const canvas = app.canvas;
+  let pos = null;
+  if (typeof canvas.convertEventToCanvasOffset === "function") {
+    try {
+      pos = canvas.convertEventToCanvasOffset({ clientX, clientY });
+    } catch {
+      pos = null;
+    }
+  }
+  if (!pos || pos.length < 2) pos = viewportCenterPos();
+  graph.beforeChange?.();
+  let node = null;
+  try {
+    node = window.LiteGraph.createNode(type, undefined, { targetGraph: graph });
+    if (node) {
+      node.pos = pos;
+      graph.add(node);
+      const w = (node.widgets || []).find((x) => x.name === widgetName);
+      if (w) {
+        w.value = value;
+        if (w.inputEl) w.inputEl.value = String(value);
+        w.callback?.(value);
+      }
+    }
+  } finally {
+    graph.afterChange?.();
+  }
+  if (node) {
+    try {
+      canvas.selectItems?.([node]);
+    } catch {
+      /* selection is best-effort */
+    }
+  }
 }
 
 // --- context menu, clipboard, toast -----------------------------------------

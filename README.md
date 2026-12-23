@@ -1,0 +1,108 @@
+# Asset Dock
+
+A bottom-docked gallery for ComfyUI-generated media — images and videos, plus the
+model files (LoRAs, checkpoints, VAEs, ControlNets) already indexed by ComfyUI —
+in a resizable panel that keeps out of your way.
+
+**Pure frontend.** It reads ComfyUI's official assets API (`/api/assets`, enabled
+with `--enable-assets`) and writes back only through official endpoints (the
+`favorite` tag, asset `user_metadata`, and `/upload/image` when you drag media
+out). No nodes, no model loading, no server-side code of its own, nothing that
+touches the graph or renderer internals.
+
+## Requirements
+
+- ComfyUI started with `--enable-assets`
+- Tested against ComfyUI 0.49 / frontend 1.62.x
+
+## Install
+
+1. Clone into your custom nodes folder:
+   ```
+   cd ComfyUI/custom_nodes
+   git clone https://github.com/<your-account>/ComfyUI-AssetDock.git
+   ```
+   (or install from git URL via ComfyUI Manager, once listed)
+2. Make sure the server runs with `--enable-assets` (add it to your launch
+   command/bat).
+3. Restart ComfyUI, then hard-refresh the browser (Ctrl+Shift+R).
+
+The dock appears as a **▤ Asset Dock** tab at the bottom-left corner; click it to
+open.
+
+## Features
+
+- **Three tabs** — Media (generated images/videos), Library (indexed model files
+  by type), Diffusion (diffusion models). Wrapping grid with a Cols control,
+  infinite scroll, and a Fit toggle that letterboxes frames instead of cropping.
+- **Geometry that respects your layout** — the dock insets itself around
+  ComfyUI's side panels (the assets/nodes/models/console sidebar, docked agent
+  panel) instead of covering them; drag the strip along its top edge to resize;
+  minimize to just the header with **–** (or double-click the top edge); close
+  with **▾** back to the corner tab. Height and minimized state persist.
+- **Search** — model names searched server-side (Library); prompt content
+  searched client-side by parsing embedded PNG `prompt`/`workflow` chunks (Media).
+- **Favorites** — the official `favorite` tag, so favorites also show in
+  ComfyUI's own Assets panel.
+- **Drag out** — drop a model on the canvas to create its loader node
+  (LoraLoader / CLIPLoader / …) with the file pre-selected; drop an image or
+  video to copy it into `input/` and create a `LoadImage` / `LoadVideo`.
+- **Workflow reuse (♻)** — open the image's embedded workflow in a new tab.
+- **Metadata inspector (ℹ)** — prompt, seeds, and the embedded graph.
+- **Batch actions** — ctrl/shift-click (or Ctrl+A) to multi-select; favorite,
+  unfavorite, download, or remove-from-dock in one go (remove deletes the dock
+  record; files stay on disk).
+- **Cover images** — assign a generated image as the visual reference for any
+  model/LoRA; the cover becomes the model's Library thumbnail. See below.
+- **Lightbox** with keyboard navigation, and **live updates** — the dock follows
+  new generations while it's open.
+
+## Cover images (visual references for models)
+
+1. Generate an image with the LoRA/model you want to reference.
+2. In the dock (Media tab), right-click the image → **Set as cover image…**.
+3. The picker pre-fills with the model loaders that image's workflow actually
+   loaded; you can also search every indexed model by name. Click a row to
+   assign.
+4. In Library mode, the model's card now shows the cover as its thumbnail.
+   Right-click the model → **Clear cover image** to remove it.
+
+Covers are stored in the asset's official `user_metadata`
+(`PUT /api/assets/{id}`), so they persist server-side across reloads, browsers
+and dock reinstalls.
+
+## Keyboard
+
+| Key | Action |
+| --- | --- |
+| ← → ↑ ↓ | move selection |
+| Ctrl/Cmd + click | toggle a card in the selection |
+| Shift + click | select a range |
+| Ctrl/Cmd + A | select all loaded cards |
+| F | favorite / unfavorite the selected card |
+| Esc | clear selection; close menu, picker, inspector or lightbox |
+| ← → in lightbox | previous / next |
+
+## Data & privacy
+
+- Reads: the assets list/detail endpoints (including each asset's tags and
+  `user_metadata`).
+- Writes: the `favorite` tag, `user_metadata` (covers only), and `/upload/image`
+  (only when you drag media out to the canvas).
+- Dock UI state lives in your browser's localStorage under `assetdock.*`
+  (open/cols/fit/mode/libType/fav/height/collapsed/debug).
+- No telemetry, no external requests.
+
+## Troubleshooting
+
+- **No dock at all** — the server must run with `--enable-assets`; then
+  hard-refresh (Ctrl+Shift+R).
+- **Dock mis-measures the sidebar** — set `localStorage.setItem("assetdock.debug", "1")`
+  and reload: the console logs one line per inset change naming exactly which
+  elements the dock measured at the screen edges.
+- **Library search finds nothing** — the assets seeder indexes models
+  asynchronously after startup; wait for the scan to finish.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

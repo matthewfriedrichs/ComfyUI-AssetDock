@@ -20,7 +20,7 @@ touches the graph or renderer internals.
 1. Clone into your custom nodes folder:
    ```
    cd ComfyUI/custom_nodes
-   git clone https://github.com/<your-account>/ComfyUI-AssetDock.git
+   git clone https://github.com/matthewfriedrichs/ComfyUI-AssetDock.git
    ```
    (or install from git URL via ComfyUI Manager, once listed)
 2. Make sure the server runs with `--enable-assets` (add it to your launch

@@ -219,7 +219,14 @@ function isResult(a) {
 async function fetchJson(url) {
   const res = await api.fetchApi(url);
   if (!res.ok) {
-    renderError(res.status);
+    let code = "";
+    try {
+      const body = await res.json();
+      code = (body && body.error && body.error.code) || "";
+    } catch {
+      /* non-JSON error body: fall back to the status line */
+    }
+    renderError(res.status, code);
     return null;
   }
   return res.json();
@@ -316,7 +323,7 @@ function addAssets(items, { prepend }) {
   return fresh.length;
 }
 
-function renderError(status) {
+function renderError(status, code) {
   if (!cardsEl) return;
   hideSentinel();
   cardsEl.innerHTML = "";
@@ -324,10 +331,15 @@ function renderError(status) {
   const msg = document.createElement("div");
   msg.style.cssText =
     "padding:24px;color:#a1a1aa;font-size:13px;font-family:" + MONO + ";grid-column:1/-1;";
+  // 503 SERVICE_DISABLED is the assets feature gate: say exactly what to do,
+  // since the dock cannot enable it itself (core startup owns that decision).
   msg.textContent =
-    status === 404 || status === 403
-      ? "Assets API unavailable — start ComfyUI with --enable-assets to use the dock."
-      : `Could not load assets (HTTP ${status || "network"}). Retry with ↻.`;
+    status === 503 && (!code || code === "SERVICE_DISABLED")
+      ? "Assets system is disabled — the dock needs it. Relaunch ComfyUI with " +
+        "--enable-assets (without --disable-assets), then refresh this page."
+      : status === 404 || status === 403
+        ? "Assets API unavailable — start ComfyUI with --enable-assets to use the dock."
+        : `Could not load assets (HTTP ${status || "network"}). Retry with ↻.`;
   cardsEl.appendChild(msg);
 }
 

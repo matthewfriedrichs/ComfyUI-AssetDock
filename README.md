@@ -103,6 +103,10 @@ and dock reinstalls.
 
 - **No dock at all** — the server must run with `--enable-assets`; then
   hard-refresh (Ctrl+Shift+R).
+- **"Assets system is disabled" in the dock** — relaunch ComfyUI with
+  `--enable-assets` (without `--disable-assets`) and refresh the page. The dock
+  cannot enable the assets system itself: that decision is owned by ComfyUI
+  core startup.
 - **Dock mis-measures the sidebar** — set `localStorage.setItem("assetdock.debug", "1")`
   and reload: the console logs one line per inset change naming exactly which
   elements the dock measured at the screen edges.

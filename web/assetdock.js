@@ -1304,7 +1304,7 @@ function showAssetMenu(asset, x, y) {
   item("Copy path", () => copyText(asset.loader_path || asset.name, "path"));
   const fullPath = (asset.metadata || {}).file_path;
   if (fullPath) item("Copy full path", () => copyText(fullPath, "full path"));
-  if (model) {
+  if (isModelAsset(asset)) {
     if (coverOf(asset)) item("Clear cover image", () => clearCover(asset));
   } else {
     item("Set as cover image…", () => openCoverPicker(asset));

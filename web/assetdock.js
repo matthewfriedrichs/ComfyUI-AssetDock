@@ -37,6 +37,11 @@ import { api } from "../../scripts/api.js";
 // workflow — read generically from the standard PNG `prompt` chunk. No
 // node-type knowledge and no coupling to any custom node.
 //
+// Workflow reuse: the ♻ button (card or lightbox) reopens the image's
+// embedded `workflow` chunk in a new ComfyUI tab via the frontend's own
+// workflow-tab store (located at runtime; falls back to loading in the
+// current tab if unavailable). The current graph is never disturbed.
+//
 // Keyboard (dock open, lightbox closed): left/right move one card, up/down one
 // row, PageUp/PageDown jump a viewport page, Home/End jump to the ends, Enter
 // opens the lightbox. In the lightbox, left/right step through the list.
@@ -402,8 +407,10 @@ function buildCard(asset) {
     toggleFavorite(asset);
   };
 
-  // Media cards get a metadata inspector button (top-right).
+  // Media cards get a metadata inspector and a workflow-reuse button
+  // (top-right).
   let infoBtn = null;
+  let reuseBtn = null;
   if (!model) {
     infoBtn = document.createElement("button");
     infoBtn.textContent = "ℹ";
@@ -414,6 +421,16 @@ function buildCard(asset) {
     infoBtn.onclick = (e) => {
       e.stopPropagation();
       openInspector(asset);
+    };
+    reuseBtn = document.createElement("button");
+    reuseBtn.textContent = "♻";
+    reuseBtn.title = "Reuse workflow (opens it in a new tab)";
+    reuseBtn.style.cssText =
+      "position:absolute;top:4px;right:30px;z-index:2;border:none;background:rgba(0,0,0,.55);" +
+      "color:#a1a1aa;border-radius:4px;padding:1px 6px;font-size:12px;line-height:1.4;cursor:pointer;";
+    reuseBtn.onclick = (e) => {
+      e.stopPropagation();
+      reuseWorkflow(asset);
     };
   }
 
@@ -490,6 +507,7 @@ function buildCard(asset) {
   cap.textContent = asset.display_name || asset.name;
 
   card.append(star, thumb, cap);
+  if (reuseBtn) card.appendChild(reuseBtn);
   if (infoBtn) card.appendChild(infoBtn);
   return card;
 }
@@ -1053,20 +1071,28 @@ async function fetchAssetMeta(asset) {
       const seeds = [];
       const strings = [];
       let raw = null;
+      let workflow = null;
       for (const chunk of pngTextChunks(bytes)) {
-        if (chunk.keyword !== "prompt") continue;
-        try {
-          const apiPrompt = JSON.parse(chunk.value);
-          raw = apiPrompt;
-          for (const node of Object.values(apiPrompt)) {
-            if (node && node.inputs) collectMetaInputs(node.inputs, seeds, strings);
+        if (chunk.keyword === "prompt" && !raw) {
+          try {
+            const apiPrompt = JSON.parse(chunk.value);
+            raw = apiPrompt;
+            for (const node of Object.values(apiPrompt)) {
+              if (node && node.inputs) collectMetaInputs(node.inputs, seeds, strings);
+            }
+          } catch {
+            /* not JSON: nothing structured to extract */
           }
-        } catch {
-          /* not JSON: nothing structured to extract */
+        } else if (chunk.keyword === "workflow" && !workflow) {
+          try {
+            workflow = JSON.parse(chunk.value);
+          } catch {
+            /* not JSON: no reusable graph */
+          }
         }
-        break; // the first prompt chunk is all we need
+        if (raw && workflow) break; // both chunks found
       }
-      meta = { seeds, strings, raw };
+      meta = { seeds, strings, raw, workflow };
     }
   } catch {
     meta = null; // unreachable file
@@ -1221,6 +1247,138 @@ function renderInspectorBody(body, asset, meta) {
       "border-radius:6px;padding:8px 10px;color:#71717a;max-height:300px;overflow-y:auto;margin:6px 0 0;";
     details.append(summary, pre);
     body.appendChild(details);
+  }
+}
+
+// --- reuse workflow -----------------------------------------------------------
+//
+// The "workflow" tEXt chunk of a generated image holds the full UI-format
+// graph. The ♻ button reopens it without disturbing the current graph, using
+// the frontend's own workflow-tab machinery: the workflow store's
+// createTemporary() + openWorkflow() — the same pair the queue's "open job in
+// a new tab" uses. That store lives in an ES-module chunk that isn't on the
+// public API surface, so it's located at runtime: the loaded workflowStore
+// chunk is found via the resource timeline, its export map is parsed to find
+// the store composable (the store factory call keyed `workflow`), and the
+// chunk is imported dynamically (already in the module registry, so this is
+// free). If anything is unavailable — a frontend that restructures this — we
+// fall back to app.loadGraphData() in the current tab, which is official and
+// stable. Nothing here is coupled to any custom node.
+
+let tabStorePromise = null;
+
+function findWorkflowStoreChunkUrl() {
+  try {
+    const entries = performance.getEntriesByType("resource");
+    for (let i = entries.length - 1; i >= 0; i--) {
+      if (/\/assets\/workflowStore-[^/]+\.js$/.test(entries[i].name)) {
+        return entries[i].name;
+      }
+    }
+  } catch {
+    /* performance API unavailable */
+  }
+  return null;
+}
+
+// Candidate store-composable locals: <name> = <factory>(`workflow`, ...).
+// The `workflow` key distinguishes the main store from e.g. `workflowDraftV2`.
+function parseStoreCandidateLocals(src) {
+  const locals = [];
+  const re = /([A-Za-z0-9_$]+)\s*=\s*[A-Za-z0-9_$]+\(\s*`workflow`\s*,/g;
+  let m;
+  while ((m = re.exec(src)) && locals.length < 5) locals.push(m[1]);
+  return locals;
+}
+
+// Resolve a local binding to its exported name via the module's export map
+// (`export{local as exported, ...}`); returns the local itself when exported
+// unaliased, or null when the local isn't exported.
+function resolveExportName(src, local) {
+  const expIdx = src.lastIndexOf("export{");
+  if (expIdx < 0) return null;
+  const expEnd = src.indexOf("}", expIdx);
+  if (expEnd < 0) return null;
+  for (const entry of src.slice(expIdx + "export{".length, expEnd).split(",")) {
+    const t = entry.trim();
+    if (t === local) return local;
+    const m = /^([A-Za-z0-9_$]+)\s+as\s+([A-Za-z0-9_$]+)$/.exec(t);
+    if (m && m[1] === local) return m[2];
+  }
+  return null;
+}
+
+async function getWorkflowTabStore() {
+  if (!tabStorePromise) {
+    tabStorePromise = (async () => {
+      const url = findWorkflowStoreChunkUrl();
+      if (!url) return null;
+      let src = null;
+      try {
+        const res = await fetch(url);
+        if (res.ok) src = await res.text();
+      } catch {
+        /* chunk unreachable */
+      }
+      if (!src) return null;
+      const mod = await import(url);
+      for (const local of parseStoreCandidateLocals(src)) {
+        const exportName = resolveExportName(src, local);
+        if (!exportName) continue;
+        const factory = mod[exportName];
+        if (typeof factory !== "function") continue;
+        let store = null;
+        try {
+          store = factory();
+        } catch {
+          continue;
+        }
+        if (
+          store &&
+          typeof store.createTemporary === "function" &&
+          typeof store.openWorkflow === "function"
+        ) {
+          return store;
+        }
+      }
+      return null;
+    })();
+    // Don't cache failures — a later click may succeed once the chunk loads.
+    tabStorePromise.then((s) => {
+      if (!s) tabStorePromise = null;
+    });
+  }
+  return tabStorePromise;
+}
+
+async function reuseWorkflow(asset) {
+  const meta = await fetchAssetMeta(asset);
+  if (!meta || !meta.workflow || typeof meta.workflow !== "object") {
+    toast("No workflow metadata in this image");
+    return;
+  }
+  const graph = meta.workflow;
+  const store = await getWorkflowTabStore();
+  if (store) {
+    try {
+      const base = (asset.name || "reused").replace(/\.[^.]+$/, "");
+      const wf = store.createTemporary(`${base}.json`, graph);
+      if (wf) {
+        await store.openWorkflow(wf);
+        toast("Workflow opened in a new tab");
+        return;
+      }
+    } catch (err) {
+      console.warn("[AssetDock] tab-store open failed, falling back", err);
+    }
+  }
+  // Fallback: official app API, current tab.
+  try {
+    await app.loadGraphData(graph, true, true, null, { initiator: "user" });
+    toast("Workflow loaded in the current tab (new-tab API unavailable)");
+  } catch (err) {
+    console.warn("[AssetDock] loadGraphData failed", err);
+    toast("Could not load this image's workflow");
   }
 }
 
@@ -1698,12 +1856,20 @@ function openLightbox(asset) {
     "border:1px solid #3f3f46;border-radius:4px;background:#18181b;color:#a1a1aa;" +
     "font-size:11px;padding:3px 10px;cursor:pointer;white-space:nowrap;";
   lbInfo.onclick = () => openInspector(asset);
+  const lbReuse = document.createElement("button");
+  lbReuse.textContent = "♻ Reuse";
+  lbReuse.title = "Open this image's workflow in a new tab";
+  lbReuse.style.cssText =
+    "border:1px solid #3f3f46;border-radius:4px;background:#18181b;color:#a1a1aa;" +
+    "font-size:11px;padding:3px 10px;cursor:pointer;white-space:nowrap;";
+  lbReuse.onclick = () => reuseWorkflow(asset);
   bar.append(
     navBtn("‹", "Previous (←)", () => lightboxNavigate(-1)),
     name,
     meta,
     openTab,
     lbStar,
+    lbReuse,
     lbInfo,
     navBtn("›", "Next (→)", () => lightboxNavigate(1))
   );

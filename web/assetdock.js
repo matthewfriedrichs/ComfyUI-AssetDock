@@ -1995,9 +1995,9 @@ function buildUI() {
 // screen edges and can cover it. The dock insets itself (and its collapsed tab)
 // so nothing is hidden, whichever side a panel is on. Insets come from two
 // sources: the known panel selectors the frontend's own canvas-viewport
-// observer uses, plus a generic edge scan for any fixed/absolute element
-// hugging a viewport edge (catches rails/panels under other ids or frontend
-// versions). A ResizeObserver tracks collapse/resize smoothly; a debounced
+// observer uses, plus a generic two-pass edge scan (narrow edge-hugging
+// chrome at any CSS position, plus the frontend's own inset workspace area —
+// see edgeChromeInsets). A ResizeObserver tracks collapse/resize smoothly; a debounced
 // MutationObserver re-attaches it if the panels are re-created; each applied
 // inset change logs one console line naming what it measured. A 6px strip
 // along the dock's top edge resizes its height (drag; double-click minimizes),
@@ -2034,14 +2034,22 @@ function applyPanelRect(rect, insets, matched, label) {
   }
 }
 
-// Generic fallback: any fixed/absolute element hugging a viewport edge that is
-// tall and narrow enough to be chrome (a side rail/panel), not the canvas, an
-// overlay or a toast. Catches side panels whose ids/classes we don't know —
-// e.g. a sidebar rendered under a different frontend version or layout mode.
+// Generic fallback, two passes over the DOM:
+// 1. Narrow chrome: any element hugging a viewport edge that is tall (>=60vh)
+//    and narrow (<=50vw) is a side rail/panel. No CSS-position requirement:
+//    the minimized icon rail is an in-flow flex child, not a fixed overlay,
+//    so position would filter out exactly the case we need to catch.
+// 2. Workspace area: the frontend sizes the canvas/workspace to the space
+//    left over after its chrome (rail, open side panel). Such an element is
+//    wide but not full-width, tall, and starts near the top-left; its edges
+//    are ground truth for the insets in every state — panel expanded, panel
+//    minimized to the rail, or focus mode with no chrome at all.
+// Catches side panels whose ids/classes we don't know — e.g. a sidebar
+// rendered under a different frontend version or layout mode.
 function edgeChromeInsets(insets, matched) {
   const vw = window.innerWidth;
   const vh = window.innerHeight;
-  const maxW = vw * 0.5; // chrome is at most half the viewport wide
+  const maxW = vw * 0.5; // narrow chrome is at most half the viewport wide
   const minH = vh * 0.6; // chrome spans most of the viewport height
   const all = document.body.getElementsByTagName("*");
   for (let i = 0; i < all.length; i++) {
@@ -2056,24 +2064,38 @@ function edgeChromeInsets(insets, matched) {
     }
     const r = el.getBoundingClientRect();
     if (r.width <= 0 || r.height <= 0) continue;
-    if (r.width > maxW || r.height < minH) continue;
-    const pos = getComputedStyle(el).position;
-    if (pos !== "fixed" && pos !== "absolute") continue;
+    if (r.height < minH) continue;
     const label =
       (el.id && "#" + el.id) ||
       (el.getAttribute("data-testid") && "[data-testid=" + el.getAttribute("data-testid") + "]") ||
       (typeof el.className === "string" && el.className.trim() ? "." + el.className.trim().split(/\s+/)[0] : el.tagName);
-    if (r.left < vw * 0.2 && r.right > 0 && r.right < vw * 0.5) {
-      if (r.right > insets.left) {
-        insets.left = Math.ceil(r.right);
-        matched.push(label);
+    if (r.width <= maxW) {
+      // pass 1: narrow edge-hugging chrome
+      if (r.left < vw * 0.2 && r.right > 0 && r.right < vw * 0.5) {
+        if (r.right > insets.left) {
+          insets.left = Math.ceil(r.right);
+          matched.push(label);
+        }
+      } else if (r.right > vw * 0.8 && r.left > vw * 0.5 && r.left < vw) {
+        const inset = vw - r.left;
+        if (inset > insets.right) {
+          insets.right = Math.ceil(inset);
+          matched.push(label);
+        }
       }
-    } else if (r.right > vw * 0.8 && r.left > vw * 0.5 && r.left < vw) {
-      const inset = vw - r.left;
-      if (inset > insets.right) {
-        insets.right = Math.ceil(inset);
-        matched.push(label);
-      }
+      continue;
+    }
+    // pass 2: wide workspace/canvas area inset by the surrounding chrome
+    if (r.width >= vw * 0.99) continue; // body-level wrapper: spans everything
+    if (r.top >= vh * 0.2 || r.left >= vw * 0.2) continue;
+    if (r.left > insets.left) {
+      insets.left = Math.ceil(r.left);
+      matched.push(label);
+    }
+    const rightInset = vw - r.right;
+    if (rightInset > 0 && rightInset < maxW && rightInset > insets.right) {
+      insets.right = Math.ceil(rightInset);
+      matched.push(label);
     }
   }
 }

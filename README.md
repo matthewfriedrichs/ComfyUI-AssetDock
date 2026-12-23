@@ -69,7 +69,9 @@ open.
 
 You can also **drag an image/video card onto a model card** (Library mode) to
 assign the cover in one gesture — the model card highlights while a media drag
-is over it.
+is over it. Since Media and Library are separate views, dragging an image
+**over the Library tab** flips the dock to Library mid-drag; the model cards
+appear and you drop onto one.
 
 Covers are stored in the asset's official `user_metadata`
 (`PUT /api/assets/{id}`), so they persist server-side across reloads, browsers

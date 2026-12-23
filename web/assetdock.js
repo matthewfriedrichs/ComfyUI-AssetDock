@@ -488,6 +488,7 @@ function buildCard(asset) {
   card.draggable = true;
   card.addEventListener("dragstart", (e) => {
     dockDragAsset = asset;
+    coverBridgeDone = false;
     e.dataTransfer.effectAllowed = "copy";
     e.dataTransfer.setData("text/plain", asset.loader_path || asset.name);
   });
@@ -650,6 +651,8 @@ function updateStarUI(asset) {
 // adds a name search over every indexed model.
 
 const COVER_KEY = "dockCover";
+let libraryTabBtn = null; // Library tab chip: drag-over bridge (see below)
+let coverBridgeDone = false; // one mid-drag view switch per drag
 
 function coverOf(asset) {
   const md = asset.user_metadata;
@@ -755,6 +758,28 @@ function modelLoadersFromMeta(meta) {
     }
   }
   return [...new Set(names)];
+}
+
+// Drag-bridge: Media and Library are exclusive views, so a media card can
+// never be dragged onto a model card directly. Dragging a media card over the
+// Library tab flips the view mid-drag instead; the model cards then appear and
+// the image drops onto one of them. The source card leaves the DOM when the
+// view switches — per spec the drop still lands, but dragend may not fire, so
+// drag state is reset on dragstart/drop instead of relying on dragend.
+function attachCoverBridge(btn) {
+  btn.addEventListener("dragover", (e) => {
+    if (!dockDragAsset || isModelAsset(dockDragAsset) || state.mode === "library") return;
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+    btn.style.borderColor = "#818cf8";
+    if (!coverBridgeDone) {
+      coverBridgeDone = true;
+      setMode("library"); // renderTabs re-attaches the bridge to the new chip
+    }
+  });
+  btn.addEventListener("dragleave", () => {
+    btn.style.borderColor = "";
+  });
 }
 
 // --- cover picker ------------------------------------------------------------
@@ -1129,12 +1154,23 @@ function pickLoaderValue(widget, asset) {
 
 function onDockDragEnd() {
   dockDragAsset = null;
+  coverBridgeDone = false;
+}
+
+// Internal drags carry the text/plain payload set on dragstart. External file
+// drags (Explorer) carry "Files" and must never be treated as ours: dragend
+// may not fire when the source card left the DOM mid-drag, so a stale
+// dockDragAsset would otherwise misread an external drop.
+function dragIsInternal(e) {
+  const types = e.dataTransfer ? Array.from(e.dataTransfer.types || []) : [];
+  return types.includes("text/plain");
 }
 
 // Only the graph canvas needs preventDefault on dragover (so the drop fires);
 // textareas keep the browser's native text-insert behavior untouched.
 function onDockDragOver(e) {
   if (!dockDragAsset) return;
+  if (!dragIsInternal(e)) return;
   if (e.target && e.target.id === "graph-canvas") {
     e.preventDefault();
     if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
@@ -1143,6 +1179,7 @@ function onDockDragOver(e) {
 
 function onDockDrop(e) {
   if (!dockDragAsset) return;
+  if (!dragIsInternal(e)) return;
   // NB: dockDragAsset is cleared on dragend (which always follows a drag), not
   // here — drops on dock cards (cover assignment) read it from their own
   // handlers, which run after this capture-phase listener returns.
@@ -2081,10 +2118,12 @@ function renderTabs() {
       "background:" + (active ? "#312e81" : "transparent") + ";color:" + (active ? "#f4f4f5" : "#d4d4d8") + ";" +
       "font-size:11px;font-weight:600;padding:2px 10px;cursor:pointer;";
     b.onclick = fn;
+    if (label === "Library") libraryTabBtn = b;
     tabsEl.appendChild(b);
   };
   tabBtn("Media", state.mode === "media", () => setMode("media"));
   tabBtn("Library", state.mode === "library", () => setMode("library"));
+  if (libraryTabBtn) attachCoverBridge(libraryTabBtn);
 }
 
 function renderChips() {

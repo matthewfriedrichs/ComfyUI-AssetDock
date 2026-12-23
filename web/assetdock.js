@@ -23,6 +23,13 @@ import { api } from "../../scripts/api.js";
 // the dock parses the embedded PNG tEXt chunks client-side (newest images
 // first, capped, cached in memory). No server or custom-node changes needed.
 //
+// Geometry: the dock insets itself around ComfyUI's side panels (the assets/
+// nodes/models/console sidebar and the docked agent panel, measured per frame
+// by edgeChromeInsets), resizes by dragging the strip along its top edge, and
+// minimizes to just its header; height and minimized state persist. Models can
+// carry a cover image (stored in the asset's official user_metadata) rendered
+// as the Library thumbnail — see the cover section below.
+//
 // Drag-out: every card is draggable. Dropping a model on the canvas creates
 // the matching loader node (LoraLoader/CLIPLoader/UpscaleModelLoader/…) with
 // the file pre-selected; dropping an image/video copies it into input/ (via
@@ -68,6 +75,7 @@ const PANEL_HEIGHT = 262; // default dock height (px)
 const PANEL_MIN_H = 120; // minimum dock height (px)
 const PANEL_MAX_VH = 0.75; // maximum dock height, fraction of the viewport
 const HANDLE_H = 6; // resize-handle strip along the dock's top edge (px)
+const DOCK_VERSION = "1.0.0"; // surfaced in tooltips; bump on each release
 const FETCH_DEBOUNCE_MS = 4000;
 const PAGE_SIZE = 100; // assets per API page (server max is 500)
 const CARD_H = 150; // thumbnail height
@@ -549,6 +557,7 @@ function buildCard(asset) {
   card.append(star, thumb, cap);
   if (reuseBtn) card.appendChild(reuseBtn);
   if (infoBtn) card.appendChild(infoBtn);
+  applyAria(card);
   return card;
 }
 
@@ -603,6 +612,7 @@ function updateStarUI(asset) {
       star.textContent = isFav ? "★" : "☆";
       star.style.color = isFav ? "#fbbf24" : "#a1a1aa";
       star.title = label;
+      star.setAttribute("aria-label", label);
     }
   }
   if (lightboxEl && lightboxAssetId === asset.id) {
@@ -611,6 +621,7 @@ function updateStarUI(asset) {
       lbStar.textContent = isFav ? "★" : "☆";
       lbStar.style.color = isFav ? "#fbbf24" : "#a1a1aa";
       lbStar.title = label;
+      lbStar.setAttribute("aria-label", label);
     }
   }
 }
@@ -1030,6 +1041,7 @@ function showAssetMenu(asset, x, y) {
   menuEl.style.left = Math.max(4, Math.min(x, window.innerWidth - 180)) + "px";
   menuEl.style.top = Math.max(4, Math.min(y, window.innerHeight - 90)) + "px";
   document.body.appendChild(menuEl);
+  applyAria(menuEl);
   document.addEventListener("mousedown", onMenuOutside, true);
 }
 
@@ -1092,6 +1104,14 @@ function toast(msg) {
   toastTimer = setTimeout(() => {
     el.style.opacity = "0";
   }, 1800);
+}
+
+// Icon-only controls carry a title tooltip; mirror it into aria-label so
+// assistive tech announces them too. Called for every root that adds controls.
+function applyAria(root) {
+  root.querySelectorAll("[title]:not([aria-label])").forEach((el) => {
+    el.setAttribute("aria-label", el.getAttribute("title"));
+  });
 }
 
 // --- metadata inspector ------------------------------------------------------
@@ -1226,6 +1246,7 @@ async function openInspector(asset) {
   const meta = await fetchAssetMeta(asset);
   if (inspectorAssetId !== asset.id) return; // closed or replaced while loading
   renderInspectorBody(body, asset, meta);
+  applyAria(body);
 }
 
 function renderInspectorBody(body, asset, meta) {
@@ -1606,6 +1627,7 @@ function updateBatchBar() {
   btn("↓ Download", "Download all selected files", batchDownload);
   btn("✕ Remove", "Remove selected from the dock (files stay on disk)", batchRemove);
   btn("Clear", "Clear selection (Esc)", clearMultiSelect);
+  applyAria(batchBarEl);
 }
 
 async function batchFavorite(on) {
@@ -1801,6 +1823,7 @@ function buildHeader() {
   const title = document.createElement("span");
   title.textContent = "Asset Dock";
   title.style.cssText = "font-size:12px;font-weight:600;color:#e4e4e7;letter-spacing:.02em;";
+  title.title = "Asset Dock v" + DOCK_VERSION;
 
   countEl = document.createElement("span");
   countEl.style.cssText = "font-size:11px;color:#71717a;font-family:" + MONO + ";";
@@ -1931,6 +1954,7 @@ function buildUI() {
   // Collapsed tab
   tabEl = document.createElement("button");
   tabEl.textContent = "▤ Asset Dock";
+  tabEl.title = "Asset Dock v" + DOCK_VERSION + " — click to open";
   tabEl.style.cssText =
     "position:fixed;left:12px;bottom:12px;z-index:" + DOCK_Z + ";" +
     "background:#18181b;color:#d4d4d8;border:1px solid #3f3f46;border-radius:6px;" +
@@ -1986,6 +2010,8 @@ function buildUI() {
   setFilter(state.filter); // sync chip styling without clobbering state
   setFit(state.fit);
   applyOpen();
+  applyAria(panelEl);
+  applyAria(tabEl);
 }
 
 // --- dock geometry: sidebar insets, resize, collapse -------------------------
@@ -2118,6 +2144,15 @@ function sidePanelInsets() {
 
 let insetRaf = 0;
 let lastInsetKey = "";
+// Diagnostics are opt-in: set assetdock.debug=1 in localStorage to get the
+// one-line-per-change inset log (useful when the dock ever mis-measures).
+function dockDebug(...args) {
+  try {
+    if (localStorage.getItem("assetdock.debug") === "1") console.info("[AssetDock]", ...args);
+  } catch {
+    /* storage unavailable (private mode): diagnostics off */
+  }
+}
 function applyDockInsets() {
   // Coalesce bursts (ResizeObserver fires per animation frame while a panel
   // slides) into one measurement per frame.
@@ -2134,7 +2169,7 @@ function applyDockInsets() {
       lastInsetKey = key;
       // One line per change: shows what the dock considers edge chrome, so a
       // misplaced dock can be diagnosed from the browser console.
-      console.info("[assetdock] side insets", key, "via", matched.join(", ") || "(none)");
+      dockDebug("side insets", key, "via", matched.join(", ") || "(none)");
     }
   });
 }
@@ -2380,6 +2415,7 @@ function openLightbox(asset) {
   overlay.append(media, bar);
   document.body.appendChild(overlay);
   lightboxEl = overlay;
+  applyAria(overlay);
   document.addEventListener("keydown", onLightboxKey);
 }
 

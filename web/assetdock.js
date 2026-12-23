@@ -12,23 +12,26 @@ import { api } from "../../scripts/api.js";
 // disturbing the scroll position. The header's Fit toggle letterboxes frames
 // into the cell (contain) instead of cropping them (cover).
 //
-// Two modes: Media (generated images/videos) and Library (model files —
-// LoRAs, checkpoints, VAEs, ControlNets — already indexed in the assets DB).
-// Any asset can be starred; favorites are stored server-side as the "favorite"
-// tag via POST/DELETE /api/assets/{id}/tags, so they also show in the
-// official Assets panel.
+// Three views: Media (generated images/videos only), Models (indexed model
+// files — LoRAs, checkpoints, VAEs, ControlNets — only), and All (everything
+// at once). Media excludes model files server-side via the umbrella "models"
+// tag. Any asset can be starred; favorites are stored server-side as the
+// "favorite" tag via POST/DELETE /api/assets/{id}/tags, so they also show in
+// the official Assets panel.
 //
-// Search: Library mode searches model names server-side (name_contains).
-// Media mode searches prompt content — the API doesn't index prompt text, so
-// the dock parses the embedded PNG tEXt chunks client-side (newest images
-// first, capped, cached in memory). No server or custom-node changes needed.
+// Search: Models searches file names server-side (name_contains). Media and
+// All search prompt content — the API doesn't index prompt text, so the dock
+// parses the embedded PNG tEXt chunks client-side (newest images first,
+// capped, cached in memory); in All view models additionally match by name.
+// No server or custom-node changes needed.
 //
 // Geometry: the dock insets itself around ComfyUI's side panels (the assets/
 // nodes/models/console sidebar and the docked agent panel, measured per frame
 // by edgeChromeInsets), resizes by dragging the strip along its top edge, and
 // minimizes to just its header; height and minimized state persist. Models can
 // carry a cover image (stored in the asset's official user_metadata) rendered
-// as the Library thumbnail — see the cover section below.
+// as the model card's thumbnail in the Models and All views — see the cover
+// section below.
 //
 // Drag-out: every card is draggable. Dropping a model on the canvas creates
 // the matching loader node (LoraLoader/CLIPLoader/UpscaleModelLoader/…) with
@@ -101,6 +104,15 @@ const LIB_TYPES = {
   controlnet: { tag: "model_type:controlnet", label: "ControlNet" },
 };
 
+// Dock views: media (generated images/videos only), models (indexed model
+// files only), all (everything at once). "library" is the pre-rename value of
+// assetdock.mode and migrates to "models".
+const DOCK_MODES = ["media", "models", "all"];
+function normalizeMode(m) {
+  if (m === "library") return "models";
+  return DOCK_MODES.includes(m) ? m : "media";
+}
+
 // Dragging a model card onto the canvas creates the matching loader node.
 const LOADER_NODES = {
   "model_type:loras": { type: "LoraLoader", widget: "lora_name" },
@@ -122,7 +134,7 @@ const state = {
     parseInt(localStorage.getItem("assetdock.height") || String(PANEL_HEIGHT), 10)
   ),
   collapsed: localStorage.getItem("assetdock.collapsed") === "1", // minimized to header
-  mode: localStorage.getItem("assetdock.mode") === "library" ? "library" : "media",
+  mode: normalizeMode(localStorage.getItem("assetdock.mode")),
   libType: Object.hasOwn(LIB_TYPES, localStorage.getItem("assetdock.libType"))
     ? localStorage.getItem("assetdock.libType")
     : "loras",
@@ -191,21 +203,25 @@ function fmtTime(iso) {
 
 // --- data -------------------------------------------------------------------
 
-// Query builder for the current mode: media = newest-first with temp previews
-// excluded; library = name-sorted model files filtered by type tag. The
-// "favorite" tag (when ★ is on) is applied server-side in both modes.
+// Query builder for the current view: media = newest-first with temp previews
+// and model files excluded; models = name-sorted model files filtered by type
+// tag; all = newest-first with temp previews excluded, everything else kept.
+// The "favorite" tag (when ★ is on) is applied server-side in every view.
 function buildListUrl(afterCursor, limit = PAGE_SIZE) {
-  const isLib = state.mode === "library";
+  const isModels = state.mode === "models";
   let url =
     "/api/assets?limit=" + limit +
-    "&sort=" + (isLib ? "name" : "created_at") +
-    "&order=" + (isLib ? "asc" : "desc");
-  if (!isLib) url += "&tags_none=temp";
+    "&sort=" + (isModels ? "name" : "created_at") +
+    "&order=" + (isModels ? "asc" : "desc");
+  // Every model file carries the umbrella "models" tag (no model_type:* asset
+  // lacks it), so excluding it separates models from media server-side;
+  // "temp" keeps preview frames out.
+  if (!isModels) url += "&tags_none=" + (state.mode === "media" ? "models,temp" : "temp");
   const tags = [];
-  if (isLib) tags.push(LIB_TYPES[state.libType].tag);
+  if (isModels) tags.push(LIB_TYPES[state.libType].tag);
   if (state.favOnly) tags.push("favorite");
   if (tags.length) url += "&tags_all=" + encodeURIComponent(tags.join(","));
-  if (isLib && state.query) {
+  if (isModels && state.query) {
     url += "&name_contains=" + encodeURIComponent(state.query);
   }
   if (afterCursor) url += "&after=" + encodeURIComponent(afterCursor);
@@ -319,7 +335,7 @@ function addAssets(items, { prepend }) {
     for (const asset of fresh) appendCard(asset); // hot path: incremental
   }
   updateCount();
-  if (state.mode === "media" && state.query) startPromptScan();
+  if (state.mode !== "models" && state.query) startPromptScan();
   return fresh.length;
 }
 
@@ -362,12 +378,26 @@ function hideSentinel() {
 
 // --- cards ------------------------------------------------------------------
 
+// Query match per asset kind: images match their prompt content (client-side
+// PNG-chunk search), models match by file name. In Media view the list is
+// media-only, so this reduces to the prompt search; in All view both apply.
+function queryMatches(asset, q) {
+  if (isModelAsset(asset)) {
+    const hay = [asset.name, asset.display_name, asset.loader_path]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase();
+    return hay.includes(q);
+  }
+  return (promptCache.get(asset.id) || "").toLowerCase().includes(q);
+}
+
 function visibleAssets() {
-  if (state.mode !== "media") return state.assets; // already server-filtered
+  if (state.mode === "models") return state.assets; // already server-filtered
   let list = state.assets;
   if (state.query) {
     const q = state.query.toLowerCase();
-    list = list.filter((a) => (promptCache.get(a.id) || "").toLowerCase().includes(q));
+    list = list.filter((a) => queryMatches(a, q));
   }
   if (state.filter === "all") return list;
   return list.filter((a) => mediaKind(a) === state.filter);
@@ -389,13 +419,14 @@ function showEmpty() {
   empty.style.cssText = "padding:24px;color:#71717a;font-size:13px;grid-column:1/-1;";
   if (state.favOnly && !state.assets.length) {
     empty.textContent = "No favorites yet — star something with ☆ (or press f).";
-  } else if (state.mode === "library") {
+  } else if (state.mode === "models") {
     empty.textContent = `No ${LIB_TYPES[state.libType].label.toLowerCase()} found.`;
-  } else if (state.mode === "media" && state.query) {
-    empty.textContent = `No images match "${state.query}" (searched latest ${Math.min(
-      state.assets.length,
-      PROMPT_SCAN_MAX
-    )}).`;
+  } else if (state.query) {
+    const scanned = promptCandidates().length;
+    empty.textContent =
+      state.mode === "media"
+        ? `No images match "${state.query}" (searched latest ${scanned}).`
+        : `No matches for "${state.query}" (searched latest ${scanned} images and model names).`;
   } else {
     empty.textContent = state.assets.length
       ? "No assets match this filter yet."
@@ -657,13 +688,13 @@ function updateStarUI(asset) {
 // A model asset (LoRA, checkpoint, VAE, …) can carry a reference image: the
 // cover is stored in the asset's official user_metadata (PUT /api/assets/{id}),
 // so it is server-persisted, frontend-only, and survives reloads, browsers and
-// dock reinstalls. Covers render as the model card's thumbnail in Library mode.
-// Assignment starts from the image side (right-click -> Set as cover image…):
-// the picker pre-fills with the model loaders the image's own workflow used and
-// adds a name search over every indexed model.
+// dock reinstalls. Covers render as the model card's thumbnail in the Models
+// and All views. Assignment starts from the image side (right-click -> Set as
+// cover image…): the picker pre-fills with the model loaders the image's own
+// workflow used and adds a name search over every indexed model.
 
 const COVER_KEY = "dockCover";
-let libraryTabBtn = null; // Library tab chip: drag-over bridge (see below)
+let modelsTabBtn = null; // Models tab chip: drag-over bridge (see below)
 let coverBridgeDone = false; // one mid-drag view switch per drag
 
 function coverOf(asset) {
@@ -772,21 +803,23 @@ function modelLoadersFromMeta(meta) {
   return [...new Set(names)];
 }
 
-// Drag-bridge: Media and Library are exclusive views, so a media card can
-// never be dragged onto a model card directly. Dragging a media card over the
-// Library tab flips the view mid-drag instead; the model cards then appear and
-// the image drops onto one of them. The source card leaves the DOM when the
-// view switches — per spec the drop still lands, but dragend may not fire, so
-// drag state is reset on dragstart/drop instead of relying on dragend.
+// Drag-bridge: Media and Models are exclusive views, so from Media mode a
+// media card can never be dragged onto a model card directly. Dragging a media
+// card over the Models tab flips the view mid-drag instead; the model cards
+// then appear and the image drops onto one of them. (In the All view both card
+// kinds are on screen, so no bridge is needed there.) The source card leaves
+// the DOM when the view switches — per spec the drop still lands, but dragend
+// may not fire, so drag state is reset on dragstart/drop instead of relying on
+// dragend.
 function attachCoverBridge(btn) {
   btn.addEventListener("dragover", (e) => {
-    if (!dockDragAsset || isModelAsset(dockDragAsset) || state.mode === "library") return;
+    if (!dockDragAsset || isModelAsset(dockDragAsset) || state.mode !== "media") return;
     e.preventDefault();
     if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
     btn.style.borderColor = "#818cf8";
     if (!coverBridgeDone) {
       coverBridgeDone = true;
-      setMode("library"); // renderTabs re-attaches the bridge to the new chip
+      setMode("models"); // renderTabs re-attaches the bridge to the new chip
     }
   });
   btn.addEventListener("dragleave", () => {
@@ -957,11 +990,12 @@ async function openCoverPicker(imageAsset) {
 
 // --- search ------------------------------------------------------------------
 
-// Library mode: the official API filters names server-side via name_contains
-// (see buildListUrl). Media mode: prompt content search — the assets API
-// doesn't index prompt text, so we parse the PNG tEXt chunks ourselves. Only
-// the newest PROMPT_SCAN_MAX images are scanned; parsed blobs are cached in
-// memory for the session. Everything stays client-side.
+// Models view: the official API filters names server-side via name_contains
+// (see buildListUrl). Media and All views: prompt content search — the assets
+// API doesn't index prompt text, so we parse the PNG tEXt chunks ourselves.
+// Only the newest PROMPT_SCAN_MAX images are scanned; parsed blobs are cached
+// in memory for the session. In All view models match by name instead
+// (queryMatches). Everything stays client-side.
 
 const promptCache = new Map(); // asset id -> searchable blob ("" = no metadata)
 const promptInflight = new Set();
@@ -1078,7 +1112,7 @@ function collectPromptStrings(value, out, depth) {
 
 function updateSearchStatus() {
   if (!searchStatusEl) return;
-  if (!state.query || state.mode !== "media") {
+  if (!state.query || state.mode === "models") {
     searchStatusEl.textContent = "";
     return;
   }
@@ -1089,12 +1123,17 @@ function updateSearchStatus() {
     return;
   }
   const q = state.query.toLowerCase();
-  const matches = candidates.filter(
-    (a) => (promptCache.get(a.id) || "").toLowerCase().includes(q)
-  ).length;
+  let matches = candidates.filter((a) => queryMatches(a, q)).length;
+  if (state.mode === "all") {
+    matches += state.assets.filter((a) => isModelAsset(a) && queryMatches(a, q)).length;
+  }
+  const scope =
+    state.mode === "all"
+      ? ` in latest ${candidates.length} images + ${state.assets.filter(isModelAsset).length} models`
+      : ` in latest ${candidates.length}`;
   searchStatusEl.textContent = matches
-    ? `${matches} match${matches === 1 ? "" : "es"} in latest ${candidates.length}`
-    : `no matches in latest ${candidates.length}`;
+    ? `${matches} match${matches === 1 ? "" : "es"}${scope}`
+    : `no matches${scope}`;
 }
 
 function onSearchInput() {
@@ -1108,7 +1147,7 @@ function onSearchInput() {
 function applySearch(q) {
   if (state.query === q) return;
   state.query = q;
-  if (state.mode === "library") {
+  if (state.mode === "models") {
     resetAndLoad(); // server-side name_contains
     return;
   }
@@ -1124,9 +1163,11 @@ function applySearch(q) {
 function updateSearchPlaceholder() {
   if (!searchEl) return;
   searchEl.placeholder =
-    state.mode === "library"
-      ? "Search LoRA / model names…"
-      : "Search prompts in images…";
+    state.mode === "models"
+      ? "Search model names…"
+      : state.mode === "all"
+        ? "Search prompts and model names…"
+        : "Search prompts in images…";
 }
 
 // --- drag out to canvas ------------------------------------------------------
@@ -2097,8 +2138,8 @@ function setMode(next) {
   renderChips();
   updateSearchPlaceholder();
   resetAndLoad();
-  // Keep an active query meaningful across the switch: media searches prompts.
-  if (state.mode === "media" && state.query) startPromptScan();
+  // Keep an active query meaningful across the switch: media/all search prompts.
+  if (state.mode !== "models" && state.query) startPromptScan();
   updateSearchStatus();
 }
 
@@ -2130,12 +2171,13 @@ function renderTabs() {
       "background:" + (active ? "#312e81" : "transparent") + ";color:" + (active ? "#f4f4f5" : "#d4d4d8") + ";" +
       "font-size:11px;font-weight:600;padding:2px 10px;cursor:pointer;";
     b.onclick = fn;
-    if (label === "Library") libraryTabBtn = b;
+    if (label === "Models") modelsTabBtn = b;
     tabsEl.appendChild(b);
   };
   tabBtn("Media", state.mode === "media", () => setMode("media"));
-  tabBtn("Library", state.mode === "library", () => setMode("library"));
-  if (libraryTabBtn) attachCoverBridge(libraryTabBtn);
+  tabBtn("Models", state.mode === "models", () => setMode("models"));
+  tabBtn("All", state.mode === "all", () => setMode("all"));
+  if (modelsTabBtn) attachCoverBridge(modelsTabBtn);
 }
 
 function renderChips() {
@@ -2151,13 +2193,15 @@ function renderChips() {
     b.onclick = fn;
     chipsEl.appendChild(b);
   };
-  if (state.mode === "media") {
-    for (const [id, label] of [["all", "All"], ["image", "Images"], ["video", "Videos"]]) {
-      chip(label, state.filter === id, null, () => setFilter(id));
-    }
-  } else {
+  if (state.mode === "models") {
     for (const id of Object.keys(LIB_TYPES)) {
       chip(LIB_TYPES[id].label, state.libType === id, null, () => setLibType(id));
+    }
+  } else {
+    // Media and All share the kind chips; in All, "All" also keeps models
+    // visible (Images/Videos filter them out — they have no image/video mime).
+    for (const [id, label] of [["all", "All"], ["image", "Images"], ["video", "Videos"]]) {
+      chip(label, state.filter === id, null, () => setFilter(id));
     }
   }
   chip("★ Starred", state.favOnly, "Only favorites (server-side)", () => setFavOnly(!state.favOnly));
@@ -2186,8 +2230,7 @@ function buildHeader() {
 
   searchEl = document.createElement("input");
   searchEl.type = "text";
-  searchEl.placeholder =
-    state.mode === "library" ? "Search LoRA / model names…" : "Search prompts in images…";
+  updateSearchPlaceholder(); // per-view placeholder; single source of truth
   searchEl.style.cssText =
     "width:190px;background:#101012;border:1px solid #3f3f46;border-radius:4px;" +
     "color:#e4e4e7;font-size:11px;padding:3px 8px;outline:none;";
@@ -2665,7 +2708,9 @@ function onLightboxKey(e) {
 }
 
 function lightboxNavigate(delta) {
-  const list = visibleAssets();
+  // The lightbox only shows media; in the All view model files are mixed into
+  // the list, so navigation skips anything that isn't an image or video.
+  const list = visibleAssets().filter((a) => mediaKind(a) !== "other");
   if (!list.length || !lightboxAssetId) return;
   const idx = list.findIndex((a) => a.id === lightboxAssetId);
   if (idx < 0) return;

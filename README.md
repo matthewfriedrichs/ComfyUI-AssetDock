@@ -32,16 +32,18 @@ open.
 
 ## Features
 
-- **Three tabs** — Media (generated images/videos), Library (indexed model files
-  by type), Diffusion (diffusion models). Wrapping grid with a Cols control,
-  infinite scroll, and a Fit toggle that letterboxes frames instead of cropping.
+- **Three tabs** — Media (generated images/videos only), Models (indexed model
+  files by type: LoRAs, checkpoints, diffusion models, VAEs, ControlNets), and
+  All (everything at once). Wrapping grid with a Cols control, infinite scroll,
+  and a Fit toggle that letterboxes frames instead of cropping.
 - **Geometry that respects your layout** — the dock insets itself around
   ComfyUI's side panels (the assets/nodes/models/console sidebar, docked agent
   panel) instead of covering them; drag the strip along its top edge to resize;
   minimize to just the header with **–** (or double-click the top edge); close
   with **▾** back to the corner tab. Height and minimized state persist.
-- **Search** — model names searched server-side (Library); prompt content
-  searched client-side by parsing embedded PNG `prompt`/`workflow` chunks (Media).
+- **Search** — model file names searched server-side (Models tab); prompt
+  content searched client-side by parsing embedded PNG `prompt`/`workflow`
+  chunks (Media); the All tab searches both.
 - **Favorites** — the official `favorite` tag, so favorites also show in
   ComfyUI's own Assets panel.
 - **Drag out** — drop a model on the canvas to create its loader node
@@ -53,7 +55,7 @@ open.
   unfavorite, download, or remove-from-dock in one go (remove deletes the dock
   record; files stay on disk).
 - **Cover images** — assign a generated image as the visual reference for any
-  model/LoRA; the cover becomes the model's Library thumbnail. See below.
+  model/LoRA; the cover becomes the model's thumbnail in the Models tab. See below.
 - **Lightbox** with keyboard navigation, and **live updates** — the dock follows
   new generations while it's open.
 
@@ -64,14 +66,15 @@ open.
 3. The picker pre-fills with the model loaders that image's workflow actually
    loaded; you can also search every indexed model by name. Click a row to
    assign.
-4. In Library mode, the model's card now shows the cover as its thumbnail.
+4. In the Models tab, the model's card now shows the cover as its thumbnail.
    Right-click the model → **Clear cover image** to remove it.
 
-You can also **drag an image/video card onto a model card** (Library mode) to
-assign the cover in one gesture — the model card highlights while a media drag
-is over it. Since Media and Library are separate views, dragging an image
-**over the Library tab** flips the dock to Library mid-drag; the model cards
-appear and you drop onto one.
+You can also **drag an image/video card onto a model card** to assign the cover
+in one gesture — the model card highlights while a media drag is over it. Since
+Media and Models are separate views, dragging an image **over the Models tab**
+flips the dock to Models mid-drag; the model cards appear and you drop onto one.
+(In the All tab both card kinds are already on screen — drag straight onto a
+model card.)
 
 Covers are stored in the asset's official `user_metadata`
 (`PUT /api/assets/{id}`), so they persist server-side across reloads, browsers
@@ -110,7 +113,7 @@ and dock reinstalls.
 - **Dock mis-measures the sidebar** — set `localStorage.setItem("assetdock.debug", "1")`
   and reload: the console logs one line per inset change naming exactly which
   elements the dock measured at the screen edges.
-- **Library search finds nothing** — the assets seeder indexes models
+- **Models search finds nothing** — the assets seeder indexes models
   asynchronously after startup; wait for the scan to finish.
 
 ## License

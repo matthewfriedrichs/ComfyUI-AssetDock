@@ -74,6 +74,19 @@ export function visibleAssets() {
   return list.filter((a) => mediaKind(a) === state.filter);
 }
 
+// Per-asset mirror of visibleAssets(). The incremental card-append path
+// (data.js addAssets) must skip assets the current view would filter out —
+// paging fetches whatever the server returns, and the kind/search filters are
+// client-side, so without this check a Videos/Images filter or an active
+// search shows cards that don't match it (and the lightbox then navigates a
+// list the open asset isn't in, stranding the arrow keys).
+export function matchesView(asset) {
+  if (state.mode === "models") return true;
+  if (state.query && !queryMatches(asset, state.query.toLowerCase())) return false;
+  if (state.filter === "all") return true;
+  return mediaKind(asset) === state.filter;
+}
+
 // Models view: the official API filters names server-side via name_contains
 // (see buildListUrl). Media and All views: prompt content search — the assets
 // API doesn't index prompt text, so we parse the PNG tEXt chunks ourselves.

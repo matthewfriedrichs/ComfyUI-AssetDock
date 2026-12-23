@@ -4,7 +4,7 @@
 import { appendCard, renderCards, updateCount } from "./cards.js";
 import { CARD_H_TOTAL, FETCH_DEBOUNCE_MS, LIB_TYPES, MONO, PAGE_SIZE } from "./constants.js";
 import { startPromptScan } from "./search.js";
-import { dom, state } from "./state.js";
+import { dom, matchesView, state } from "./state.js";
 import { api } from "../../../scripts/api.js";
 
 // Query builder for the current view: media = newest-first with temp previews
@@ -136,7 +136,13 @@ export function addAssets(items, { prepend }) {
   } else if (dom.cardsEl) {
     const emptyMsg = dom.cardsEl.querySelector("[data-empty-msg]");
     if (emptyMsg) emptyMsg.remove();
-    for (const asset of fresh) appendCard(asset); // hot path: incremental
+    // Hot path: incremental — but only cards the current view shows. The kind
+    // and search filters are client-side, so a page can contain assets the
+    // view would exclude; appending those would show invalid media for the
+    // filter (and break lightbox navigation for them).
+    for (const asset of fresh) {
+      if (matchesView(asset)) appendCard(asset);
+    }
   }
   updateCount();
   if (state.mode !== "models" && state.query) startPromptScan();

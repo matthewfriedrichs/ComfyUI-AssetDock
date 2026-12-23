@@ -6,7 +6,7 @@ import { DOCK_Z, MONO } from "./constants.js";
 import { openInspector } from "./inspector.js";
 import { reuseWorkflow } from "./reuse.js";
 import { selectAsset } from "./selection.js";
-import { visibleAssets } from "./state.js";
+import { state, visibleAssets } from "./state.js";
 import { applyAria, fmtSize, fmtTime, mediaKind } from "./utils.js";
 
 let lightboxEl = null;
@@ -54,10 +54,16 @@ export function onLightboxKey(e) {
 export function lightboxNavigate(delta) {
   // The lightbox only shows media; in the All view model files are mixed into
   // the list, so navigation skips anything that isn't an image or video.
-  const list = visibleAssets().filter((a) => mediaKind(a) !== "other");
-  if (!list.length || !lightboxAssetId) return;
-  const idx = list.findIndex((a) => a.id === lightboxAssetId);
-  if (idx < 0) return;
+  let list = visibleAssets().filter((a) => mediaKind(a) !== "other");
+  let idx = list.findIndex((a) => a.id === lightboxAssetId);
+  if (idx < 0) {
+    // The open asset fell out of the current view's list (a live refresh
+    // reshaped it, or it was opened under a since-changed filter): navigate
+    // the full media list instead of stranding the user with dead arrow keys.
+    list = state.assets.filter((a) => mediaKind(a) !== "other");
+    idx = list.findIndex((a) => a.id === lightboxAssetId);
+  }
+  if (idx < 0) return; // not loaded at all: nothing sane to navigate to
   const next = list[(idx + delta + list.length) % list.length];
   if (next) openLightbox(next);
 }

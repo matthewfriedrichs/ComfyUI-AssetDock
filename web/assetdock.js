@@ -30,7 +30,10 @@ import { api } from "../../scripts/api.js";
 // outputs can feed img2img chains. Assets without a known loader still drag
 // their path. Right-click → Copy path / Copy full path for specialized
 // loaders. Fresh outputs: the assets DB indexes files asynchronously, so after
-// the queue drains the dock retries its refresh until the asset total grows.
+// the queue drains the dock retries its refresh until the asset total grows —
+// and a lightweight 8s probe (one-asset count check, only while the dock is
+// open and the tab visible) catches anything else: indexing lag, files copied
+// in or deleted outside ComfyUI. The dock updates itself, hands-off.
 //
 // Metadata inspector: the ℹ button on a card (or in the lightbox) opens an
 // overlay showing how the image was made — seed, text content, and the raw
@@ -67,6 +70,7 @@ const SCROLL_MARGIN = 320; // px from the bottom that triggers the next page
 const PROMPT_SCAN_MAX = 300; // newest images scanned for prompt search
 const PROMPT_CONCURRENCY = 8; // parallel PNG fetches while scanning
 const SEARCH_DEBOUNCE_MS = 350;
+const LIVE_POLL_MS = 8000; // lightweight "did anything change?" probe interval
 const COLS_MIN = 2;
 const COLS_MAX = 24;
 const SEL_OUTLINE = "2px solid #818cf8";
@@ -164,10 +168,10 @@ function fmtTime(iso) {
 // Query builder for the current mode: media = newest-first with temp previews
 // excluded; library = name-sorted model files filtered by type tag. The
 // "favorite" tag (when ★ is on) is applied server-side in both modes.
-function buildListUrl(afterCursor) {
+function buildListUrl(afterCursor, limit = PAGE_SIZE) {
   const isLib = state.mode === "library";
   let url =
-    "/api/assets?limit=" + PAGE_SIZE +
+    "/api/assets?limit=" + limit +
     "&sort=" + (isLib ? "name" : "created_at") +
     "&order=" + (isLib ? "asc" : "desc");
   if (!isLib) url += "&tags_none=temp";
@@ -1950,6 +1954,9 @@ function applyOpen() {
   if (show) {
     if (state.loadedOnce) refreshTop();
     else loadMore();
+    startLivePoll();
+  } else {
+    stopLivePoll();
   }
 }
 
@@ -2119,6 +2126,50 @@ function schedulePostDrainRefresh() {
   setTimeout(retry, 2000);
 }
 
+// Live updates: a lightweight probe every LIVE_POLL_MS while the dock is open
+// and the page is visible. It fetches one asset (limit=1) with the current
+// query and compares the reported total — ~1 KB, no thumbnails. If the total
+// grew, the first page is refreshed (new items prepend, scroll preserved); if
+// it shrank, the view is rebuilt from scratch (removals disappear). This is
+// the safety net that makes the dock fully hands-off: it catches generations
+// the queue-drain refresh missed (indexing lag), files copied in or deleted
+// outside ComfyUI, and anything else that changes the asset set. The
+// drain-triggered refresh above stays as the fast path.
+let livePollTimer = null;
+
+function startLivePoll() {
+  if (livePollTimer) return;
+  livePollTimer = setInterval(livePollTick, LIVE_POLL_MS);
+}
+
+function stopLivePoll() {
+  if (livePollTimer) {
+    clearInterval(livePollTimer);
+    livePollTimer = null;
+  }
+}
+
+async function livePollTick() {
+  if (!state.open || document.hidden) return;
+  if (state.inflight) return; // don't overlap a user-triggered fetch
+  try {
+    const res = await api.fetchApi(buildListUrl(null, 1));
+    if (!res.ok) return;
+    const data = await res.json();
+    const total = typeof data.total === "number" ? data.total : null;
+    if (total === null || total === state.total) return;
+    if (total > state.total) refreshTop(true);
+    else resetAndLoad(); // removals: rebuild so stale cards disappear
+  } catch {
+    /* transient network error: try again next tick */
+  }
+}
+
+function onVisibilityChange() {
+  // Catch up immediately when the tab becomes visible again.
+  if (!document.hidden && state.open) livePollTick();
+}
+
 app.registerExtension({
   name: "ComfyUI.AssetDock",
   setup() {
@@ -2128,6 +2179,7 @@ app.registerExtension({
     document.addEventListener("dragover", onDockDragOver, true);
     document.addEventListener("drop", onDockDrop, true);
     document.addEventListener("dragend", onDockDragEnd, true);
+    document.addEventListener("visibilitychange", onVisibilityChange);
     api.addEventListener("status", onStatus);
   },
 });

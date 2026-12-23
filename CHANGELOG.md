@@ -30,3 +30,5 @@ Initial public release.
 - Live updates while open (queue-drain refresh + periodic total probe).
 - Accessibility: aria-labels mirrored from tooltips on icon-only controls.
 - Diagnostics opt-in via `assetdock.debug` localStorage flag.
+- Frontend split into small ES modules under `web/dock/` (one file per
+  concern, no build step) — see the Code structure section of the README.

@@ -102,6 +102,38 @@ and dock reinstalls.
   (open/cols/fit/mode/libType/fav/height/collapsed/debug).
 - No telemetry, no external requests.
 
+## Code structure
+
+The frontend lives entirely under `web/` and is split into small ES modules —
+no build step; ComfyUI loads every `.js` file under `web/` as a module.
+`web/assetdock.js` is only the entry point (extension registration + document
+listeners); the implementation is one file per concern in `web/dock/`:
+
+| Module | Responsibility |
+| --- | --- |
+| `constants.js` | shared constants: geometry, paging, scan limits, model types |
+| `state.js` | dock state, the shared `dom` refs, prompt cache, view selectors |
+| `utils.js` | pure helpers: formatting, asset classification, clipboard, toast |
+| `data.js` | assets API access: list queries, paging, incremental merge, errors |
+| `cards.js` | card grid and per-card UI (star, drag source, cover-drop target) |
+| `covers.js` | model cover images: storage, thumbnails, picker, drag bridge |
+| `search.js` | client-side prompt search: PNG chunk parsing, scan workers |
+| `drag-out.js` | drag to canvas: loader nodes, upload + load for media |
+| `menu.js` | card context menu |
+| `inspector.js` | metadata inspector overlay (prompt / seeds / workflow) |
+| `lightbox.js` | full-screen lightbox with keyboard navigation |
+| `reuse.js` | workflow reuse: reopen an embedded graph in a new tab |
+| `selection.js` | selection model and dock keyboard handling |
+| `batch.js` | multi-select batch actions (favorite / download / remove) |
+| `controls.js` | tabs, filter chips, cols/fit/mode/lib/fav setters |
+| `chrome.js` | header bar, panel and corner-tab construction |
+| `geometry.js` | sidebar-aware insets, resize, minimize, open/close |
+| `refresh.js` | live updates: queue-drain refresh and periodic total probe |
+
+Shared mutable DOM refs live in one `dom` object (`state.js`); single-owner
+variables stay module-private and are exposed through small predicate
+functions (`isMenuOpen`, `isResizeActive`, …) where other modules need them.
+
 ## Troubleshooting
 
 - **No dock at all** — the server must run with `--enable-assets`; then

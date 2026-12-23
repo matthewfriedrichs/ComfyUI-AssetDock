@@ -50,6 +50,12 @@ import { api } from "../../scripts/api.js";
 // offers favorite / unfavorite / download / remove over the official assets
 // API (remove deletes the dock record; files stay on disk).
 //
+// Dock geometry: the dock insets itself around ComfyUI's side panels (the
+// assets/nodes/models/console sidebar, docked agent panel) so they're never
+// covered, its height is resizable by dragging the strip along its top edge,
+// and it minimizes to just its header (– button, or double-click the top
+// edge). Height and minimized state persist across reloads.
+//
 // Keyboard (dock open, lightbox closed): left/right move one card, up/down one
 // row, PageUp/PageDown jump a viewport page, Home/End jump to the ends, Enter
 // opens the lightbox. In the lightbox, left/right step through the list.
@@ -58,7 +64,10 @@ import { api } from "../../scripts/api.js";
 // ---------------------------------------------------------------------------
 
 const DOCK_Z = 9500; // above canvas widgets, below ComfyUI modal layers
-const PANEL_HEIGHT = 262;
+const PANEL_HEIGHT = 262; // default dock height (px)
+const PANEL_MIN_H = 120; // minimum dock height (px)
+const PANEL_MAX_VH = 0.75; // maximum dock height, fraction of the viewport
+const HANDLE_H = 6; // resize-handle strip along the dock's top edge (px)
 const FETCH_DEBOUNCE_MS = 4000;
 const PAGE_SIZE = 100; // assets per API page (server max is 500)
 const CARD_H = 150; // thumbnail height
@@ -101,6 +110,10 @@ const state = {
   filter: localStorage.getItem("assetdock.filter") || "all", // all | image | video
   cols: clampCols(parseInt(localStorage.getItem("assetdock.cols") || "8", 10)),
   fit: localStorage.getItem("assetdock.fit") === "1", // fit frames to cell (no crop)
+  panelHeight: clampPanelHeight(
+    parseInt(localStorage.getItem("assetdock.height") || String(PANEL_HEIGHT), 10)
+  ),
+  collapsed: localStorage.getItem("assetdock.collapsed") === "1", // minimized to header
   mode: localStorage.getItem("assetdock.mode") === "library" ? "library" : "media",
   libType: Object.hasOwn(LIB_TYPES, localStorage.getItem("assetdock.libType"))
     ? localStorage.getItem("assetdock.libType")
@@ -141,6 +154,11 @@ let searchEl = null;
 let searchStatusEl = null;
 let cardsById = {};
 let sentinelEl = null;
+let collapseBtnEl = null;
+let panelRO = null; // tracks ComfyUI side-panel size changes
+let panelMO = null; // re-attaches the RO if panels are re-created
+let panelAttachTimer = null;
+let resizeDrag = null;
 
 const MONO = "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
 
@@ -1065,7 +1083,9 @@ function toast(msg) {
       "max-width:80vw;overflow:hidden;text-overflow:ellipsis;transition:opacity .3s;";
     document.body.appendChild(el);
   }
-  el.style.bottom = (state.open ? PANEL_HEIGHT + 14 : 14) + "px";
+  const dockH =
+    state.open && panelEl ? Math.ceil(panelEl.getBoundingClientRect().height) : 0;
+  el.style.bottom = (dockH > 0 ? dockH + 14 : 14) + "px";
   el.textContent = msg;
   el.style.opacity = "1";
   clearTimeout(toastTimer);
@@ -1547,7 +1567,9 @@ function selectAllVisible() {
 
 function updateBatchBar() {
   const n = state.multiSel.size;
-  if (!n) {
+  if (!n || state.collapsed) {
+    // While minimized the bar would sit on the header; hide it (the selection
+    // itself persists and returns with the dock).
     if (batchBarEl) {
       batchBarEl.remove();
       batchBarEl = null;
@@ -1878,9 +1900,19 @@ function buildHeader() {
     "font-size:13px;padding:2px 10px;cursor:pointer;";
   refresh.onclick = () => refreshTop(true);
 
+  // Minimize toggle: shrink the dock to just its header (the ▾ button still
+  // closes it completely). Double-clicking the dock's top edge does the same.
+  collapseBtnEl = document.createElement("button");
+  collapseBtnEl.textContent = state.collapsed ? "▴" : "–";
+  collapseBtnEl.title = "Minimize dock to its header (or double-click the dock's top edge)";
+  collapseBtnEl.style.cssText =
+    "border:1px solid #3f3f46;border-radius:4px;background:transparent;color:#a1a1aa;" +
+    "font-size:12px;padding:2px 10px;cursor:pointer;";
+  collapseBtnEl.onclick = () => toggleCollapsed();
+
   const close = document.createElement("button");
   close.textContent = "▾";
-  close.title = "Collapse dock";
+  close.title = "Close dock (hide until reopened from the corner tab)";
   close.style.cssText =
     "border:1px solid #3f3f46;border-radius:4px;background:transparent;color:#a1a1aa;" +
     "font-size:12px;padding:2px 10px;cursor:pointer;";
@@ -1888,7 +1920,7 @@ function buildHeader() {
 
   head.append(
     title, countEl, tabsEl, chipsEl, searchWrap, searchStatusEl,
-    colsWrap, fitEl, spacer, refresh, close
+    colsWrap, fitEl, spacer, refresh, collapseBtnEl, close
   );
   renderTabs();
   renderChips();
@@ -1910,8 +1942,22 @@ function buildUI() {
   panelEl = document.createElement("div");
   panelEl.style.cssText =
     "position:fixed;left:0;right:0;bottom:0;z-index:" + DOCK_Z + ";" +
-    `height:${PANEL_HEIGHT}px;background:#18181b;border-top:1px solid #3f3f46;` +
+    `height:${state.panelHeight}px;background:#18181b;border-top:1px solid #3f3f46;` +
     "display:flex;flex-direction:column;box-shadow:0 -6px 24px rgba(0,0,0,.45);";
+  // Resize handle along the top edge: drag to resize the dock, double-click
+  // to minimize/expand it.
+  const handle = document.createElement("div");
+  handle.style.cssText =
+    "flex:0 0 auto;height:" + HANDLE_H + "px;cursor:ns-resize;background:transparent;";
+  handle.title = "Drag to resize · double-click to minimize/expand";
+  handle.addEventListener("mousedown", onHandleMouseDown);
+  handle.addEventListener("dblclick", toggleCollapsed);
+  handle.addEventListener("mouseenter", () => {
+    if (!resizeDrag) handle.style.background = "#27272a";
+  });
+  handle.addEventListener("mouseleave", () => {
+    if (!resizeDrag) handle.style.background = "transparent";
+  });
   headerEl = buildHeader();
   cardsEl = document.createElement("div");
   cardsEl.style.cssText =
@@ -1920,7 +1966,7 @@ function buildUI() {
     "overflow-y:auto;overflow-x:hidden;";
   cardsEl.style.gridTemplateColumns = `repeat(${state.cols}, minmax(0, 1fr))`;
   cardsEl.addEventListener("scroll", onDockScroll);
-  panelEl.append(headerEl, cardsEl);
+  panelEl.append(handle, headerEl, cardsEl);
   document.body.appendChild(panelEl);
 
   // Thumbnail fit mode is a class on the grid: cover (crop to fill, default)
@@ -1931,9 +1977,154 @@ function buildUI() {
     ".assetdock-fit .assetdock-media{object-fit:contain}";
   document.head.appendChild(style);
 
+  initPanelObservers();
+  applyDockInsets();
+  applyDockLayout();
+  window.addEventListener("resize", onWindowResize);
   setFilter(state.filter); // sync chip styling without clobbering state
   setFit(state.fit);
   applyOpen();
+}
+
+// --- dock geometry: sidebar insets, resize, collapse -------------------------
+//
+// The dock sits at the bottom of the viewport, but ComfyUI's own side panels
+// (the assets/nodes/models/console sidebar, the docked agent panel) occupy the
+// screen edges and can cover it. The dock measures those panels' rendered
+// rects — the same selectors and width>0 check the frontend's own canvas
+// viewport observer uses — and insets itself (and its collapsed tab) so
+// nothing is hidden, whichever side a panel is on. A ResizeObserver tracks
+// collapse/resize smoothly; a debounced MutationObserver re-attaches it if the
+// panels are re-created. A 6px strip along the dock's top edge resizes its
+// height (drag; double-click minimizes), and the header's – button minimizes
+// the dock to just its header. Height and collapsed state persist.
+
+const SIDE_PANEL_SELECTORS = [
+  "#first-side-panel",
+  "#last-side-panel",
+  '[data-testid="docked-agent-panel"]',
+];
+
+function clampPanelHeight(h) {
+  const max = Math.floor(window.innerHeight * PANEL_MAX_VH);
+  return Math.min(max, Math.max(PANEL_MIN_H, Math.round(h)));
+}
+
+function applyPanelRect(rect, insets) {
+  if (!rect || rect.width <= 0) return;
+  const vw = window.innerWidth;
+  const centerX = rect.left + rect.width / 2;
+  if (centerX < vw / 2) {
+    // left-side panel: the dock starts after it
+    insets.left = Math.max(insets.left, Math.ceil(rect.right));
+  } else {
+    // right-side panel: the dock ends before it
+    insets.right = Math.max(insets.right, Math.ceil(vw - rect.left));
+  }
+}
+
+function sidePanelInsets() {
+  const insets = { left: 0, right: 0 };
+  for (const sel of SIDE_PANEL_SELECTORS) {
+    let rect = null;
+    try {
+      rect = document.querySelector(sel)?.getBoundingClientRect();
+    } catch {
+      /* selector engine hiccup: ignore this panel */
+    }
+    applyPanelRect(rect, insets);
+  }
+  return insets;
+}
+
+function applyDockInsets() {
+  if (!panelEl || !tabEl) return;
+  const { left, right } = sidePanelInsets();
+  panelEl.style.left = left + "px";
+  panelEl.style.right = right + "px";
+  tabEl.style.left = 12 + left + "px";
+}
+
+function observeSidePanels() {
+  if (!panelRO) return;
+  for (const sel of SIDE_PANEL_SELECTORS) {
+    const el = document.querySelector(sel);
+    if (el) panelRO.observe(el);
+  }
+}
+
+function initPanelObservers() {
+  if (panelRO) return;
+  panelRO = new ResizeObserver(() => applyDockInsets());
+  // Panels can be re-created when the layout mode changes; re-attach whenever
+  // the DOM changes (debounced — the RO's initial callback for a newly
+  // observed element re-applies the insets, so the dock follows along).
+  panelMO = new MutationObserver(() => {
+    clearTimeout(panelAttachTimer);
+    panelAttachTimer = setTimeout(observeSidePanels, 300);
+  });
+  panelMO.observe(document.body, { childList: true, subtree: true });
+  observeSidePanels();
+}
+
+function onWindowResize() {
+  applyDockInsets();
+  const h = clampPanelHeight(state.panelHeight);
+  if (h !== state.panelHeight) {
+    state.panelHeight = h;
+    applyDockLayout();
+  }
+}
+
+function applyDockLayout() {
+  if (!panelEl) return;
+  cardsEl.style.display = state.collapsed ? "none" : "";
+  panelEl.style.height = state.collapsed ? "auto" : state.panelHeight + "px";
+  if (collapseBtnEl) {
+    collapseBtnEl.textContent = state.collapsed ? "▴" : "–";
+    collapseBtnEl.title = state.collapsed
+      ? "Expand dock"
+      : "Minimize dock to its header (or double-click the dock's top edge)";
+  }
+}
+
+function setCollapsed(collapsed) {
+  state.collapsed = !!collapsed;
+  localStorage.setItem("assetdock.collapsed", state.collapsed ? "1" : "0");
+  applyDockLayout();
+  updateBatchBar(); // the floating bar would sit on the header while minimized
+}
+
+function toggleCollapsed() {
+  setCollapsed(!state.collapsed);
+}
+
+function onHandleMouseDown(e) {
+  if (e.button !== 0) return;
+  e.preventDefault();
+  if (state.collapsed) setCollapsed(false); // dragging from minimized expands
+  resizeDrag = { startY: e.clientY, startH: panelEl.getBoundingClientRect().height };
+  document.addEventListener("mousemove", onResizeMove);
+  document.addEventListener("mouseup", onResizeUp);
+  document.body.style.userSelect = "none";
+  document.body.style.cursor = "ns-resize";
+}
+
+function onResizeMove(e) {
+  if (!resizeDrag) return;
+  state.panelHeight = clampPanelHeight(
+    resizeDrag.startH + (resizeDrag.startY - e.clientY)
+  );
+  panelEl.style.height = state.panelHeight + "px";
+}
+
+function onResizeUp() {
+  resizeDrag = null;
+  document.removeEventListener("mousemove", onResizeMove);
+  document.removeEventListener("mouseup", onResizeUp);
+  document.body.style.userSelect = "";
+  document.body.style.cursor = "";
+  localStorage.setItem("assetdock.height", String(state.panelHeight));
 }
 
 function onDockScroll() {
@@ -1952,6 +2143,7 @@ function applyOpen() {
   tabEl.style.display = show ? "none" : "block";
   localStorage.setItem("assetdock.open", show ? "1" : "0");
   if (show) {
+    applyDockInsets(); // sidebar state may have changed while the dock was closed
     if (state.loadedOnce) refreshTop();
     else loadMore();
     startLivePoll();

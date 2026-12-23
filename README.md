@@ -67,6 +67,10 @@ open.
 4. In Library mode, the model's card now shows the cover as its thumbnail.
    Right-click the model → **Clear cover image** to remove it.
 
+You can also **drag an image/video card onto a model card** (Library mode) to
+assign the cover in one gesture — the model card highlights while a media drag
+is over it.
+
 Covers are stored in the asset's official `user_metadata`
 (`PUT /api/assets/{id}`), so they persist server-side across reloads, browsers
 and dock reinstalls.

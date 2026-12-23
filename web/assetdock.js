@@ -495,6 +495,30 @@ function buildCard(asset) {
     e.preventDefault();
     showAssetMenu(asset, e.clientX, e.clientY);
   });
+  if (model) {
+    // Dropping a media card here assigns it as this model's cover image.
+    const coverHighlight = (on) => {
+      card.style.borderColor = on ? "#818cf8" : "";
+      card.style.boxShadow = on ? "0 0 0 2px rgba(129,140,248,.45)" : "";
+    };
+    card.addEventListener("dragover", (e) => {
+      if (dockDragAsset && !isModelAsset(dockDragAsset)) {
+        e.preventDefault();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+        coverHighlight(true);
+      }
+    });
+    card.addEventListener("dragleave", () => coverHighlight(false));
+    card.addEventListener("drop", (e) => {
+      coverHighlight(false);
+      const src = dockDragAsset;
+      if (src && !isModelAsset(src) && src.id !== asset.id) {
+        e.preventDefault();
+        e.stopPropagation();
+        setCover(asset, src);
+      }
+    });
+  }
 
   const thumb = document.createElement("div");
   thumb.dataset.thumb = "1";
@@ -828,7 +852,9 @@ async function openCoverPicker(imageAsset) {
     return b;
   };
   const queryModels = async (q) => {
-    let url = "/api/assets?limit=12&sort=name&order=asc&include_tags=visible";
+    // NB: no include_tags param — combining it with name_contains makes the
+    // assets API return zero results; tags ride along in the default payload.
+    let url = "/api/assets?limit=12&sort=name&order=asc";
     if (q) url += "&name_contains=" + encodeURIComponent(q);
     const res = await api.fetchApi(url);
     if (!res.ok) throw new Error("HTTP " + res.status);
@@ -1117,9 +1143,11 @@ function onDockDragOver(e) {
 
 function onDockDrop(e) {
   if (!dockDragAsset) return;
+  // NB: dockDragAsset is cleared on dragend (which always follows a drag), not
+  // here — drops on dock cards (cover assignment) read it from their own
+  // handlers, which run after this capture-phase listener returns.
   const asset = dockDragAsset;
-  dockDragAsset = null;
-  if (!e.target || e.target.id !== "graph-canvas") return; // native text drop
+  if (!e.target || e.target.id !== "graph-canvas") return; // native text / card drop
   e.preventDefault();
   e.stopPropagation();
   if (isModelAsset(asset)) {

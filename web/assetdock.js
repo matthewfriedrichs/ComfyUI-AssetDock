@@ -1960,8 +1960,9 @@ function buildUI() {
   });
   headerEl = buildHeader();
   cardsEl = document.createElement("div");
+  cardsEl.className = "assetdock-grid";
   cardsEl.style.cssText =
-    `flex:1;display:grid;gap:${GAP}px;padding:8px 10px;` +
+    `flex:1;gap:${GAP}px;padding:8px 10px;` +
     `grid-auto-rows:${CARD_H_TOTAL}px;align-content:start;` +
     "overflow-y:auto;overflow-x:hidden;";
   cardsEl.style.gridTemplateColumns = `repeat(${state.cols}, minmax(0, 1fr))`;
@@ -1973,6 +1974,7 @@ function buildUI() {
   // or contain (letterbox the whole frame). One stylesheet, zero rebuilds.
   const style = document.createElement("style");
   style.textContent =
+    ".assetdock-grid{display:grid}" +
     ".assetdock-media{object-fit:cover}" +
     ".assetdock-fit .assetdock-media{object-fit:contain}";
   document.head.appendChild(style);
@@ -1990,14 +1992,17 @@ function buildUI() {
 //
 // The dock sits at the bottom of the viewport, but ComfyUI's own side panels
 // (the assets/nodes/models/console sidebar, the docked agent panel) occupy the
-// screen edges and can cover it. The dock measures those panels' rendered
-// rects — the same selectors and width>0 check the frontend's own canvas
-// viewport observer uses — and insets itself (and its collapsed tab) so
-// nothing is hidden, whichever side a panel is on. A ResizeObserver tracks
-// collapse/resize smoothly; a debounced MutationObserver re-attaches it if the
-// panels are re-created. A 6px strip along the dock's top edge resizes its
-// height (drag; double-click minimizes), and the header's – button minimizes
-// the dock to just its header. Height and collapsed state persist.
+// screen edges and can cover it. The dock insets itself (and its collapsed tab)
+// so nothing is hidden, whichever side a panel is on. Insets come from two
+// sources: the known panel selectors the frontend's own canvas-viewport
+// observer uses, plus a generic edge scan for any fixed/absolute element
+// hugging a viewport edge (catches rails/panels under other ids or frontend
+// versions). A ResizeObserver tracks collapse/resize smoothly; a debounced
+// MutationObserver re-attaches it if the panels are re-created; each applied
+// inset change logs one console line naming what it measured. A 6px strip
+// along the dock's top edge resizes its height (drag; double-click minimizes),
+// and the header's – button minimizes the dock to just its header. Height and
+// collapsed state persist.
 
 const SIDE_PANEL_SELECTORS = [
   "#first-side-panel",
@@ -2010,21 +2015,72 @@ function clampPanelHeight(h) {
   return Math.min(max, Math.max(PANEL_MIN_H, Math.round(h)));
 }
 
-function applyPanelRect(rect, insets) {
+function applyPanelRect(rect, insets, matched, label) {
   if (!rect || rect.width <= 0) return;
   const vw = window.innerWidth;
   const centerX = rect.left + rect.width / 2;
   if (centerX < vw / 2) {
     // left-side panel: the dock starts after it
-    insets.left = Math.max(insets.left, Math.ceil(rect.right));
+    if (rect.right > insets.left) {
+      insets.left = Math.ceil(rect.right);
+      matched.push(label);
+    }
   } else {
     // right-side panel: the dock ends before it
-    insets.right = Math.max(insets.right, Math.ceil(vw - rect.left));
+    if (vw - rect.left > insets.right) {
+      insets.right = Math.ceil(vw - rect.left);
+      matched.push(label);
+    }
+  }
+}
+
+// Generic fallback: any fixed/absolute element hugging a viewport edge that is
+// tall and narrow enough to be chrome (a side rail/panel), not the canvas, an
+// overlay or a toast. Catches side panels whose ids/classes we don't know —
+// e.g. a sidebar rendered under a different frontend version or layout mode.
+function edgeChromeInsets(insets, matched) {
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const maxW = vw * 0.5; // chrome is at most half the viewport wide
+  const minH = vh * 0.6; // chrome spans most of the viewport height
+  const all = document.body.getElementsByTagName("*");
+  for (let i = 0; i < all.length; i++) {
+    const el = all[i];
+    if (
+      el === panelEl || el === tabEl ||
+      (panelEl && panelEl.contains(el)) ||
+      (tabEl && tabEl.contains(el)) ||
+      el.id === "assetdock-toast"
+    ) {
+      continue;
+    }
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) continue;
+    if (r.width > maxW || r.height < minH) continue;
+    const pos = getComputedStyle(el).position;
+    if (pos !== "fixed" && pos !== "absolute") continue;
+    const label =
+      (el.id && "#" + el.id) ||
+      (el.getAttribute("data-testid") && "[data-testid=" + el.getAttribute("data-testid") + "]") ||
+      (typeof el.className === "string" && el.className.trim() ? "." + el.className.trim().split(/\s+/)[0] : el.tagName);
+    if (r.left < vw * 0.2 && r.right > 0 && r.right < vw * 0.5) {
+      if (r.right > insets.left) {
+        insets.left = Math.ceil(r.right);
+        matched.push(label);
+      }
+    } else if (r.right > vw * 0.8 && r.left > vw * 0.5 && r.left < vw) {
+      const inset = vw - r.left;
+      if (inset > insets.right) {
+        insets.right = Math.ceil(inset);
+        matched.push(label);
+      }
+    }
   }
 }
 
 function sidePanelInsets() {
   const insets = { left: 0, right: 0 };
+  const matched = [];
   for (const sel of SIDE_PANEL_SELECTORS) {
     let rect = null;
     try {
@@ -2032,17 +2088,33 @@ function sidePanelInsets() {
     } catch {
       /* selector engine hiccup: ignore this panel */
     }
-    applyPanelRect(rect, insets);
+    applyPanelRect(rect, insets, matched, sel);
   }
-  return insets;
+  edgeChromeInsets(insets, matched);
+  return { insets, matched };
 }
 
+let insetRaf = 0;
+let lastInsetKey = "";
 function applyDockInsets() {
-  if (!panelEl || !tabEl) return;
-  const { left, right } = sidePanelInsets();
-  panelEl.style.left = left + "px";
-  panelEl.style.right = right + "px";
-  tabEl.style.left = 12 + left + "px";
+  // Coalesce bursts (ResizeObserver fires per animation frame while a panel
+  // slides) into one measurement per frame.
+  if (insetRaf) return;
+  insetRaf = requestAnimationFrame(() => {
+    insetRaf = 0;
+    if (!panelEl || !tabEl) return;
+    const { insets, matched } = sidePanelInsets();
+    panelEl.style.left = insets.left + "px";
+    panelEl.style.right = insets.right + "px";
+    tabEl.style.left = 12 + insets.left + "px";
+    const key = insets.left + "/" + insets.right;
+    if (key !== lastInsetKey) {
+      lastInsetKey = key;
+      // One line per change: shows what the dock considers edge chrome, so a
+      // misplaced dock can be diagnosed from the browser console.
+      console.info("[assetdock] side insets", key, "via", matched.join(", ") || "(none)");
+    }
+  });
 }
 
 function observeSidePanels() {
@@ -2078,6 +2150,10 @@ function onWindowResize() {
 
 function applyDockLayout() {
   if (!panelEl) return;
+  // display:grid lives in the .assetdock-grid stylesheet rule, so clearing the
+  // inline property on expand restores the grid. (Clearing an inline
+  // display:grid declaration instead would collapse the grid to block and
+  // make the Cols control a no-op.)
   cardsEl.style.display = state.collapsed ? "none" : "";
   panelEl.style.height = state.collapsed ? "auto" : state.panelHeight + "px";
   if (collapseBtnEl) {

@@ -85,7 +85,7 @@ const CARD_H = 150; // thumbnail height
 const CAPTION_H = 24; // caption strip under each thumbnail
 const CARD_BORDER = 2; // 1px border top + bottom
 const CARD_H_TOTAL = CARD_H + CAPTION_H + CARD_BORDER;
-const GAP = 8; // grid gap, matches cardsEl gap
+const GAP = 8; // grid gap, matches dom.cardsEl gap
 const SCROLL_MARGIN = 320; // px from the bottom that triggers the next page
 const PROMPT_SCAN_MAX = 300; // newest images scanned for prompt search
 const PROMPT_CONCURRENCY = 8; // parallel PNG fetches while scanning
@@ -159,22 +159,25 @@ function clampCols(n) {
   return Math.min(COLS_MAX, Math.max(COLS_MIN, n));
 }
 
-let panelEl = null;
-let tabEl = null;
+const dom = {
+  panelEl: null,
+  tabEl: null,
+  cardsEl: null,
+  countEl: null,
+  colsEl: null,
+  fitEl: null,
+  chipsEl: null,
+  tabsEl: null,
+  searchEl: null,
+  searchStatusEl: null,
+  cardsById: {},
+  collapseBtnEl: null,
+  sentinelEl: null,
+};
+
 let lightboxEl = null;
 let lightboxAssetId = null;
-let cardsEl = null;
 let headerEl = null;
-let countEl = null;
-let colsEl = null;
-let fitEl = null;
-let chipsEl = null;
-let tabsEl = null;
-let searchEl = null;
-let searchStatusEl = null;
-let cardsById = {};
-let sentinelEl = null;
-let collapseBtnEl = null;
 let panelRO = null; // tracks ComfyUI side-panel size changes
 let panelMO = null; // re-attaches the RO if panels are re-created
 let panelAttachTimer = null;
@@ -271,7 +274,7 @@ async function loadMore() {
     // page adds far more height than the viewport can show).
     if (
       state.open && state.hasMore && !state.inflight &&
-      cardsEl && cardsEl.scrollHeight <= cardsEl.clientHeight + 4
+      dom.cardsEl && dom.cardsEl.scrollHeight <= dom.cardsEl.clientHeight + 4
     ) {
       loadMore();
     }
@@ -291,10 +294,10 @@ async function refreshTop(force = false) {
     const data = await fetchJson(buildListUrl(null));
     if (!data || gen !== state.queryGen) return;
     state.total = typeof data.total === "number" ? data.total : state.total;
-    const prevTop = cardsEl ? cardsEl.scrollTop : 0;
+    const prevTop = dom.cardsEl ? dom.cardsEl.scrollTop : 0;
     const added = addAssets((data.assets || []).filter(isResult), { prepend: true });
-    if (added > 0 && prevTop > 4 && cardsEl) {
-      cardsEl.scrollTop = prevTop + Math.ceil(added / state.cols) * CARD_H_TOTAL;
+    if (added > 0 && prevTop > 4 && dom.cardsEl) {
+      dom.cardsEl.scrollTop = prevTop + Math.ceil(added / state.cols) * CARD_H_TOTAL;
     }
     state.lastFetch = Date.now();
   } catch {
@@ -329,8 +332,8 @@ function addAssets(items, { prepend }) {
   state.assets = prepend ? fresh.concat(state.assets) : state.assets.concat(fresh);
   if (prepend) {
     renderCards(); // rare path: new arrivals at the top, full rebuild
-  } else if (cardsEl) {
-    const emptyMsg = cardsEl.querySelector("[data-empty-msg]");
+  } else if (dom.cardsEl) {
+    const emptyMsg = dom.cardsEl.querySelector("[data-empty-msg]");
     if (emptyMsg) emptyMsg.remove();
     for (const asset of fresh) appendCard(asset); // hot path: incremental
   }
@@ -340,10 +343,10 @@ function addAssets(items, { prepend }) {
 }
 
 function renderError(status, code) {
-  if (!cardsEl) return;
+  if (!dom.cardsEl) return;
   hideSentinel();
-  cardsEl.innerHTML = "";
-  cardsById = {};
+  dom.cardsEl.innerHTML = "";
+  dom.cardsById = {};
   const msg = document.createElement("div");
   msg.style.cssText =
     "padding:24px;color:#a1a1aa;font-size:13px;font-family:" + MONO + ";grid-column:1/-1;";
@@ -356,23 +359,23 @@ function renderError(status, code) {
       : status === 404 || status === 403
         ? "Assets API unavailable — start ComfyUI with --enable-assets to use the dock."
         : `Could not load assets (HTTP ${status || "network"}). Retry with ↻.`;
-  cardsEl.appendChild(msg);
+  dom.cardsEl.appendChild(msg);
 }
 
 function showSentinel() {
-  if (sentinelEl || !cardsEl) return;
-  sentinelEl = document.createElement("div");
-  sentinelEl.textContent = "Loading more…";
-  sentinelEl.style.cssText =
+  if (dom.sentinelEl || !dom.cardsEl) return;
+  dom.sentinelEl = document.createElement("div");
+  dom.sentinelEl.textContent = "Loading more…";
+  dom.sentinelEl.style.cssText =
     "grid-column:1/-1;padding:6px;color:#71717a;font-size:11px;text-align:center;font-family:" +
     MONO + ";";
-  cardsEl.appendChild(sentinelEl);
+  dom.cardsEl.appendChild(dom.sentinelEl);
 }
 
 function hideSentinel() {
-  if (sentinelEl) {
-    sentinelEl.remove();
-    sentinelEl = null;
+  if (dom.sentinelEl) {
+    dom.sentinelEl.remove();
+    dom.sentinelEl = null;
   }
 }
 
@@ -405,15 +408,15 @@ function visibleAssets() {
 
 function updateCount(list) {
   const n = list ? list.length : visibleAssets().length;
-  if (countEl) {
-    countEl.textContent = state.total ? `${n}/${state.total}` : String(n);
-    countEl.title = `${n} shown · ${state.total} total`;
+  if (dom.countEl) {
+    dom.countEl.textContent = state.total ? `${n}/${state.total}` : String(n);
+    dom.countEl.title = `${n} shown · ${state.total} total`;
   }
-  if (tabEl) tabEl.title = `${n} asset(s)`;
+  if (dom.tabEl) dom.tabEl.title = `${n} asset(s)`;
 }
 
 function showEmpty() {
-  if (!cardsEl) return;
+  if (!dom.cardsEl) return;
   const empty = document.createElement("div");
   empty.dataset.emptyMsg = "1";
   empty.style.cssText = "padding:24px;color:#71717a;font-size:13px;grid-column:1/-1;";
@@ -432,14 +435,14 @@ function showEmpty() {
       ? "No assets match this filter yet."
       : "No assets yet — run a workflow, or start ComfyUI with --enable-assets.";
   }
-  cardsEl.appendChild(empty);
+  dom.cardsEl.appendChild(empty);
 }
 
 function renderCards() {
-  if (!cardsEl) return;
+  if (!dom.cardsEl) return;
   hideSentinel();
-  cardsEl.innerHTML = "";
-  cardsById = {};
+  dom.cardsEl.innerHTML = "";
+  dom.cardsById = {};
   const list = visibleAssets();
   updateCount(list);
   if (!list.length) {
@@ -452,9 +455,9 @@ function renderCards() {
 
 function appendCard(asset) {
   const card = buildCard(asset);
-  cardsById[asset.id] = card;
-  if (sentinelEl) cardsEl.insertBefore(card, sentinelEl);
-  else cardsEl.appendChild(card);
+  dom.cardsById[asset.id] = card;
+  if (dom.sentinelEl) dom.cardsEl.insertBefore(card, dom.sentinelEl);
+  else dom.cardsEl.appendChild(card);
 }
 
 function buildCard(asset) {
@@ -662,7 +665,7 @@ async function toggleFavorite(asset) {
 function updateStarUI(asset) {
   const isFav = (asset.tags || []).includes("favorite");
   const label = isFav ? "Remove from favorites (f)" : "Add to favorites (f)";
-  const card = cardsById[asset.id];
+  const card = dom.cardsById[asset.id];
   if (card) {
     const star = card.querySelector("[data-star]");
     if (star) {
@@ -694,7 +697,6 @@ function updateStarUI(asset) {
 // workflow used and adds a name search over every indexed model.
 
 const COVER_KEY = "dockCover";
-let modelsTabBtn = null; // Models tab chip: drag-over bridge (see below)
 let coverBridgeDone = false; // one mid-drag view switch per drag
 
 function coverOf(asset) {
@@ -744,7 +746,7 @@ function modelGlyph() {
 
 // Swap a model card's thumbnail in place (no full grid rebuild).
 function refreshCardCover(asset) {
-  const card = cardsById[asset.id];
+  const card = dom.cardsById[asset.id];
   if (!card) return;
   const thumb = card.querySelector("[data-thumb]");
   if (thumb) buildModelThumb(thumb, asset);
@@ -1111,15 +1113,15 @@ function collectPromptStrings(value, out, depth) {
 }
 
 function updateSearchStatus() {
-  if (!searchStatusEl) return;
+  if (!dom.searchStatusEl) return;
   if (!state.query || state.mode === "models") {
-    searchStatusEl.textContent = "";
+    dom.searchStatusEl.textContent = "";
     return;
   }
   const candidates = promptCandidates();
   const scanned = candidates.filter((a) => promptCache.has(a.id)).length;
   if (scanned < candidates.length) {
-    searchStatusEl.textContent = `scanning ${scanned}/${candidates.length}…`;
+    dom.searchStatusEl.textContent = `scanning ${scanned}/${candidates.length}…`;
     return;
   }
   const q = state.query.toLowerCase();
@@ -1131,7 +1133,7 @@ function updateSearchStatus() {
     state.mode === "all"
       ? ` in latest ${candidates.length} images + ${state.assets.filter(isModelAsset).length} models`
       : ` in latest ${candidates.length}`;
-  searchStatusEl.textContent = matches
+  dom.searchStatusEl.textContent = matches
     ? `${matches} match${matches === 1 ? "" : "es"}${scope}`
     : `no matches${scope}`;
 }
@@ -1139,7 +1141,7 @@ function updateSearchStatus() {
 function onSearchInput() {
   clearTimeout(searchTimer);
   searchTimer = setTimeout(
-    () => applySearch(searchEl.value.trim()),
+    () => applySearch(dom.searchEl.value.trim()),
     SEARCH_DEBOUNCE_MS
   );
 }
@@ -1161,8 +1163,8 @@ function applySearch(q) {
 }
 
 function updateSearchPlaceholder() {
-  if (!searchEl) return;
-  searchEl.placeholder =
+  if (!dom.searchEl) return;
+  dom.searchEl.placeholder =
     state.mode === "models"
       ? "Search model names…"
       : state.mode === "all"
@@ -1485,7 +1487,7 @@ function toast(msg) {
     document.body.appendChild(el);
   }
   const dockH =
-    state.open && panelEl ? Math.ceil(panelEl.getBoundingClientRect().height) : 0;
+    state.open && dom.panelEl ? Math.ceil(dom.panelEl.getBoundingClientRect().height) : 0;
   el.style.bottom = (dockH > 0 ? dockH + 14 : 14) + "px";
   el.textContent = msg;
   el.style.opacity = "1";
@@ -1837,16 +1839,16 @@ async function reuseWorkflow(asset) {
 // --- selection & keyboard ----------------------------------------------------
 
 function applySelection() {
-  for (const id in cardsById) {
+  for (const id in dom.cardsById) {
     const on = id === state.selectedId || state.multiSel.has(id);
-    cardsById[id].style.outline = on ? SEL_OUTLINE : "";
+    dom.cardsById[id].style.outline = on ? SEL_OUTLINE : "";
   }
 }
 
 function selectAsset(id, scroll) {
   state.selectedId = id;
   applySelection();
-  if (scroll && cardsById[id]) cardsById[id].scrollIntoView({ block: "nearest" });
+  if (scroll && dom.cardsById[id]) dom.cardsById[id].scrollIntoView({ block: "nearest" });
 }
 
 function moveSelection(delta) {
@@ -1866,7 +1868,7 @@ function selectIndex(idx) {
 }
 
 function pageStep() {
-  const vh = cardsEl ? cardsEl.clientHeight : CARD_H_TOTAL * 2;
+  const vh = dom.cardsEl ? dom.cardsEl.clientHeight : CARD_H_TOTAL * 2;
   return state.cols * Math.max(1, Math.floor(vh / CARD_H_TOTAL));
 }
 
@@ -1994,7 +1996,7 @@ function updateBatchBar() {
       "display:flex;align-items:center;gap:6px;background:#18181bee;" +
       "border:1px solid #3f3f46;border-radius:8px;padding:6px 10px;" +
       "box-shadow:0 6px 24px rgba(0,0,0,.5);font-family:" + MONO + ";";
-    panelEl.appendChild(batchBarEl);
+    dom.panelEl.appendChild(batchBarEl);
   }
   batchBarEl.textContent = "";
   const count = document.createElement("span");
@@ -2107,19 +2109,19 @@ async function batchRemove() {
 function setCols(n) {
   state.cols = clampCols(n);
   localStorage.setItem("assetdock.cols", String(state.cols));
-  if (cardsEl) {
-    cardsEl.style.gridTemplateColumns = `repeat(${state.cols}, minmax(0, 1fr))`;
+  if (dom.cardsEl) {
+    dom.cardsEl.style.gridTemplateColumns = `repeat(${state.cols}, minmax(0, 1fr))`;
   }
-  if (colsEl) colsEl.textContent = String(state.cols);
+  if (dom.colsEl) dom.colsEl.textContent = String(state.cols);
 }
 
 function setFit(on) {
   state.fit = !!on;
   localStorage.setItem("assetdock.fit", state.fit ? "1" : "0");
-  if (cardsEl) cardsEl.classList.toggle("assetdock-fit", state.fit);
-  if (fitEl) {
-    fitEl.style.background = state.fit ? "#312e81" : "transparent";
-    fitEl.style.color = state.fit ? "#f4f4f5" : "#a1a1aa";
+  if (dom.cardsEl) dom.cardsEl.classList.toggle("assetdock-fit", state.fit);
+  if (dom.fitEl) {
+    dom.fitEl.style.background = state.fit ? "#312e81" : "transparent";
+    dom.fitEl.style.color = state.fit ? "#f4f4f5" : "#a1a1aa";
   }
 }
 
@@ -2161,8 +2163,8 @@ function setFavOnly(on) {
 }
 
 function renderTabs() {
-  if (!tabsEl) return;
-  tabsEl.innerHTML = "";
+  if (!dom.tabsEl) return;
+  dom.tabsEl.innerHTML = "";
   const tabBtn = (label, active, fn) => {
     const b = document.createElement("button");
     b.textContent = label;
@@ -2171,18 +2173,18 @@ function renderTabs() {
       "background:" + (active ? "#312e81" : "transparent") + ";color:" + (active ? "#f4f4f5" : "#d4d4d8") + ";" +
       "font-size:11px;font-weight:600;padding:2px 10px;cursor:pointer;";
     b.onclick = fn;
-    if (label === "Models") modelsTabBtn = b;
-    tabsEl.appendChild(b);
+    dom.tabsEl.appendChild(b);
+    return b;
   };
   tabBtn("Media", state.mode === "media", () => setMode("media"));
-  tabBtn("Models", state.mode === "models", () => setMode("models"));
+  const modelsBtn = tabBtn("Models", state.mode === "models", () => setMode("models"));
   tabBtn("All", state.mode === "all", () => setMode("all"));
-  if (modelsTabBtn) attachCoverBridge(modelsTabBtn);
+  attachCoverBridge(modelsBtn); // re-attach the drag-over bridge to the fresh chip
 }
 
 function renderChips() {
-  if (!chipsEl) return;
-  chipsEl.innerHTML = "";
+  if (!dom.chipsEl) return;
+  dom.chipsEl.innerHTML = "";
   const chip = (label, active, title, fn) => {
     const b = document.createElement("button");
     b.textContent = label;
@@ -2191,7 +2193,7 @@ function renderChips() {
       "border:1px solid #3f3f46;border-radius:4px;background:" + (active ? "#312e81" : "transparent") +
       ";color:" + (active ? "#f4f4f5" : "#a1a1aa") + ";font-size:11px;padding:2px 8px;cursor:pointer;";
     b.onclick = fn;
-    chipsEl.appendChild(b);
+    dom.chipsEl.appendChild(b);
   };
   if (state.mode === "models") {
     for (const id of Object.keys(LIB_TYPES)) {
@@ -2219,32 +2221,32 @@ function buildHeader() {
   title.style.cssText = "font-size:12px;font-weight:600;color:#e4e4e7;letter-spacing:.02em;";
   title.title = "Asset Dock v" + DOCK_VERSION;
 
-  countEl = document.createElement("span");
-  countEl.style.cssText = "font-size:11px;color:#71717a;font-family:" + MONO + ";";
+  dom.countEl = document.createElement("span");
+  dom.countEl.style.cssText = "font-size:11px;color:#71717a;font-family:" + MONO + ";";
 
-  tabsEl = document.createElement("div");
-  tabsEl.style.cssText = "display:flex;gap:4px;margin-left:4px;";
+  dom.tabsEl = document.createElement("div");
+  dom.tabsEl.style.cssText = "display:flex;gap:4px;margin-left:4px;";
 
-  chipsEl = document.createElement("div");
-  chipsEl.style.cssText = "display:flex;gap:4px;margin-left:8px;";
+  dom.chipsEl = document.createElement("div");
+  dom.chipsEl.style.cssText = "display:flex;gap:4px;margin-left:8px;";
 
-  searchEl = document.createElement("input");
-  searchEl.type = "text";
+  dom.searchEl = document.createElement("input");
+  dom.searchEl.type = "text";
   updateSearchPlaceholder(); // per-view placeholder; single source of truth
-  searchEl.style.cssText =
+  dom.searchEl.style.cssText =
     "width:190px;background:#101012;border:1px solid #3f3f46;border-radius:4px;" +
     "color:#e4e4e7;font-size:11px;padding:3px 8px;outline:none;";
-  searchEl.addEventListener("input", onSearchInput);
-  searchEl.addEventListener("keydown", (e) => {
+  dom.searchEl.addEventListener("input", onSearchInput);
+  dom.searchEl.addEventListener("keydown", (e) => {
     if (e.key === "Enter") {
       e.preventDefault();
       clearTimeout(searchTimer);
-      applySearch(searchEl.value.trim());
+      applySearch(dom.searchEl.value.trim());
     } else if (e.key === "Escape") {
-      searchEl.value = "";
+      dom.searchEl.value = "";
       clearTimeout(searchTimer);
       applySearch("");
-      searchEl.blur();
+      dom.searchEl.blur();
     }
   });
 
@@ -2255,17 +2257,17 @@ function buildHeader() {
     "border:1px solid #3f3f46;border-radius:4px;background:transparent;color:#a1a1aa;" +
     "font-size:11px;padding:2px 7px;cursor:pointer;";
   searchClear.onclick = () => {
-    searchEl.value = "";
+    dom.searchEl.value = "";
     clearTimeout(searchTimer);
     applySearch("");
   };
 
   const searchWrap = document.createElement("div");
   searchWrap.style.cssText = "display:flex;align-items:center;gap:4px;margin-left:8px;";
-  searchWrap.append(searchEl, searchClear);
+  searchWrap.append(dom.searchEl, searchClear);
 
-  searchStatusEl = document.createElement("span");
-  searchStatusEl.style.cssText =
+  dom.searchStatusEl = document.createElement("span");
+  dom.searchStatusEl.style.cssText =
     "font-size:11px;color:#71717a;font-family:" + MONO + ";white-space:nowrap;";
 
   // Cards-per-row stepper: how many columns the wrapping grid uses.
@@ -2285,25 +2287,25 @@ function buildHeader() {
     b.onclick = fn;
     return b;
   };
-  colsEl = document.createElement("span");
-  colsEl.textContent = String(state.cols);
-  colsEl.style.cssText =
+  dom.colsEl = document.createElement("span");
+  dom.colsEl.textContent = String(state.cols);
+  dom.colsEl.style.cssText =
     "font-size:11px;color:#e4e4e7;font-family:" + MONO + ";min-width:18px;text-align:center;";
   colsWrap.append(
     colsLabel,
     stepBtn("−", "Fewer columns", () => setCols(state.cols - 1)),
-    colsEl,
+    dom.colsEl,
     stepBtn("+", "More columns", () => setCols(state.cols + 1))
   );
 
   // Fit toggle: letterbox frames into the available space instead of cropping.
-  fitEl = document.createElement("button");
-  fitEl.textContent = "Fit";
-  fitEl.title = "Fit image/video frames to the available space (no cropping)";
-  fitEl.style.cssText =
+  dom.fitEl = document.createElement("button");
+  dom.fitEl.textContent = "Fit";
+  dom.fitEl.title = "Fit image/video frames to the available space (no cropping)";
+  dom.fitEl.style.cssText =
     "border:1px solid #3f3f46;border-radius:4px;background:transparent;color:#a1a1aa;" +
     "font-size:11px;padding:2px 8px;cursor:pointer;margin-left:4px;";
-  fitEl.onclick = () => setFit(!state.fit);
+  dom.fitEl.onclick = () => setFit(!state.fit);
 
   const spacer = document.createElement("div");
   spacer.style.flex = "1";
@@ -2318,13 +2320,13 @@ function buildHeader() {
 
   // Minimize toggle: shrink the dock to just its header (the ▾ button still
   // closes it completely). Double-clicking the dock's top edge does the same.
-  collapseBtnEl = document.createElement("button");
-  collapseBtnEl.textContent = state.collapsed ? "▴" : "–";
-  collapseBtnEl.title = "Minimize dock to its header (or double-click the dock's top edge)";
-  collapseBtnEl.style.cssText =
+  dom.collapseBtnEl = document.createElement("button");
+  dom.collapseBtnEl.textContent = state.collapsed ? "▴" : "–";
+  dom.collapseBtnEl.title = "Minimize dock to its header (or double-click the dock's top edge)";
+  dom.collapseBtnEl.style.cssText =
     "border:1px solid #3f3f46;border-radius:4px;background:transparent;color:#a1a1aa;" +
     "font-size:12px;padding:2px 10px;cursor:pointer;";
-  collapseBtnEl.onclick = () => toggleCollapsed();
+  dom.collapseBtnEl.onclick = () => toggleCollapsed();
 
   const close = document.createElement("button");
   close.textContent = "▾";
@@ -2335,8 +2337,8 @@ function buildHeader() {
   close.onclick = () => setOpen(false);
 
   head.append(
-    title, countEl, tabsEl, chipsEl, searchWrap, searchStatusEl,
-    colsWrap, fitEl, spacer, refresh, collapseBtnEl, close
+    title, dom.countEl, dom.tabsEl, dom.chipsEl, searchWrap, dom.searchStatusEl,
+    colsWrap, dom.fitEl, spacer, refresh, dom.collapseBtnEl, close
   );
   renderTabs();
   renderChips();
@@ -2345,19 +2347,19 @@ function buildHeader() {
 
 function buildUI() {
   // Collapsed tab
-  tabEl = document.createElement("button");
-  tabEl.textContent = "▤ Asset Dock";
-  tabEl.title = "Asset Dock v" + DOCK_VERSION + " — click to open";
-  tabEl.style.cssText =
+  dom.tabEl = document.createElement("button");
+  dom.tabEl.textContent = "▤ Asset Dock";
+  dom.tabEl.title = "Asset Dock v" + DOCK_VERSION + " — click to open";
+  dom.tabEl.style.cssText =
     "position:fixed;left:12px;bottom:12px;z-index:" + DOCK_Z + ";" +
     "background:#18181b;color:#d4d4d8;border:1px solid #3f3f46;border-radius:6px;" +
     "padding:6px 12px;font-size:12px;cursor:pointer;box-shadow:0 4px 14px rgba(0,0,0,.4);";
-  tabEl.onclick = () => setOpen(true);
-  document.body.appendChild(tabEl);
+  dom.tabEl.onclick = () => setOpen(true);
+  document.body.appendChild(dom.tabEl);
 
   // Expanded panel
-  panelEl = document.createElement("div");
-  panelEl.style.cssText =
+  dom.panelEl = document.createElement("div");
+  dom.panelEl.style.cssText =
     "position:fixed;left:0;right:0;bottom:0;z-index:" + DOCK_Z + ";" +
     `height:${state.panelHeight}px;background:#18181b;border-top:1px solid #3f3f46;` +
     "display:flex;flex-direction:column;box-shadow:0 -6px 24px rgba(0,0,0,.45);";
@@ -2376,16 +2378,16 @@ function buildUI() {
     if (!resizeDrag) handle.style.background = "transparent";
   });
   headerEl = buildHeader();
-  cardsEl = document.createElement("div");
-  cardsEl.className = "assetdock-grid";
-  cardsEl.style.cssText =
+  dom.cardsEl = document.createElement("div");
+  dom.cardsEl.className = "assetdock-grid";
+  dom.cardsEl.style.cssText =
     `flex:1;gap:${GAP}px;padding:8px 10px;` +
     `grid-auto-rows:${CARD_H_TOTAL}px;align-content:start;` +
     "overflow-y:auto;overflow-x:hidden;";
-  cardsEl.style.gridTemplateColumns = `repeat(${state.cols}, minmax(0, 1fr))`;
-  cardsEl.addEventListener("scroll", onDockScroll);
-  panelEl.append(handle, headerEl, cardsEl);
-  document.body.appendChild(panelEl);
+  dom.cardsEl.style.gridTemplateColumns = `repeat(${state.cols}, minmax(0, 1fr))`;
+  dom.cardsEl.addEventListener("scroll", onDockScroll);
+  dom.panelEl.append(handle, headerEl, dom.cardsEl);
+  document.body.appendChild(dom.panelEl);
 
   // Thumbnail fit mode is a class on the grid: cover (crop to fill, default)
   // or contain (letterbox the whole frame). One stylesheet, zero rebuilds.
@@ -2403,8 +2405,8 @@ function buildUI() {
   setFilter(state.filter); // sync chip styling without clobbering state
   setFit(state.fit);
   applyOpen();
-  applyAria(panelEl);
-  applyAria(tabEl);
+  applyAria(dom.panelEl);
+  applyAria(dom.tabEl);
 }
 
 // --- dock geometry: sidebar insets, resize, collapse -------------------------
@@ -2474,9 +2476,9 @@ function edgeChromeInsets(insets, matched) {
   for (let i = 0; i < all.length; i++) {
     const el = all[i];
     if (
-      el === panelEl || el === tabEl ||
-      (panelEl && panelEl.contains(el)) ||
-      (tabEl && tabEl.contains(el)) ||
+      el === dom.panelEl || el === dom.tabEl ||
+      (dom.panelEl && dom.panelEl.contains(el)) ||
+      (dom.tabEl && dom.tabEl.contains(el)) ||
       el.id === "assetdock-toast"
     ) {
       continue;
@@ -2552,11 +2554,11 @@ function applyDockInsets() {
   if (insetRaf) return;
   insetRaf = requestAnimationFrame(() => {
     insetRaf = 0;
-    if (!panelEl || !tabEl) return;
+    if (!dom.panelEl || !dom.tabEl) return;
     const { insets, matched } = sidePanelInsets();
-    panelEl.style.left = insets.left + "px";
-    panelEl.style.right = insets.right + "px";
-    tabEl.style.left = 12 + insets.left + "px";
+    dom.panelEl.style.left = insets.left + "px";
+    dom.panelEl.style.right = insets.right + "px";
+    dom.tabEl.style.left = 12 + insets.left + "px";
     const key = insets.left + "/" + insets.right;
     if (key !== lastInsetKey) {
       lastInsetKey = key;
@@ -2599,16 +2601,16 @@ function onWindowResize() {
 }
 
 function applyDockLayout() {
-  if (!panelEl) return;
+  if (!dom.panelEl) return;
   // display:grid lives in the .assetdock-grid stylesheet rule, so clearing the
   // inline property on expand restores the grid. (Clearing an inline
   // display:grid declaration instead would collapse the grid to block and
   // make the Cols control a no-op.)
-  cardsEl.style.display = state.collapsed ? "none" : "";
-  panelEl.style.height = state.collapsed ? "auto" : state.panelHeight + "px";
-  if (collapseBtnEl) {
-    collapseBtnEl.textContent = state.collapsed ? "▴" : "–";
-    collapseBtnEl.title = state.collapsed
+  dom.cardsEl.style.display = state.collapsed ? "none" : "";
+  dom.panelEl.style.height = state.collapsed ? "auto" : state.panelHeight + "px";
+  if (dom.collapseBtnEl) {
+    dom.collapseBtnEl.textContent = state.collapsed ? "▴" : "–";
+    dom.collapseBtnEl.title = state.collapsed
       ? "Expand dock"
       : "Minimize dock to its header (or double-click the dock's top edge)";
   }
@@ -2629,7 +2631,7 @@ function onHandleMouseDown(e) {
   if (e.button !== 0) return;
   e.preventDefault();
   if (state.collapsed) setCollapsed(false); // dragging from minimized expands
-  resizeDrag = { startY: e.clientY, startH: panelEl.getBoundingClientRect().height };
+  resizeDrag = { startY: e.clientY, startH: dom.panelEl.getBoundingClientRect().height };
   document.addEventListener("mousemove", onResizeMove);
   document.addEventListener("mouseup", onResizeUp);
   document.body.style.userSelect = "none";
@@ -2641,7 +2643,7 @@ function onResizeMove(e) {
   state.panelHeight = clampPanelHeight(
     resizeDrag.startH + (resizeDrag.startY - e.clientY)
   );
-  panelEl.style.height = state.panelHeight + "px";
+  dom.panelEl.style.height = state.panelHeight + "px";
 }
 
 function onResizeUp() {
@@ -2654,10 +2656,10 @@ function onResizeUp() {
 }
 
 function onDockScroll() {
-  if (!cardsEl) return;
+  if (!dom.cardsEl) return;
   if (
-    cardsEl.scrollTop + cardsEl.clientHeight >=
-    cardsEl.scrollHeight - SCROLL_MARGIN
+    dom.cardsEl.scrollTop + dom.cardsEl.clientHeight >=
+    dom.cardsEl.scrollHeight - SCROLL_MARGIN
   ) {
     loadMore();
   }
@@ -2665,8 +2667,8 @@ function onDockScroll() {
 
 function applyOpen() {
   const show = state.open;
-  panelEl.style.display = show ? "flex" : "none";
-  tabEl.style.display = show ? "none" : "block";
+  dom.panelEl.style.display = show ? "flex" : "none";
+  dom.tabEl.style.display = show ? "none" : "block";
   localStorage.setItem("assetdock.open", show ? "1" : "0");
   if (show) {
     applyDockInsets(); // sidebar state may have changed while the dock was closed
